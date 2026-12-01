@@ -155,7 +155,7 @@ pub(crate) struct Inner {
     pub(crate) journal: JournalStore,
     pub(crate) conflict_policy: ConflictPolicy,
     pub(crate) hook: Mutex<Option<Arc<dyn FaultHook>>>,
-    pub(crate) suppressions: SuppressionRegistry,
+    pub(crate) suppressions: Arc<SuppressionRegistry>,
     pub(crate) active: Mutex<HashMap<ResourceId, Arc<Mutex<LiveRecord>>>>,
     pub(crate) lease_tokens: Mutex<HashMap<ResourceId, Arc<Mutex<()>>>>,
     #[allow(dead_code)]
@@ -255,7 +255,7 @@ impl Inner {
         let mut enforce = self.enforce.lock();
         if enforce.refs == 0
             || enforce.parked
-            || enforce.handle.as_ref().is_some_and(WatchHandle::is_active)
+            || enforce.handle.as_ref().is_some_and(WatchHandle::is_running)
         {
             return;
         }
@@ -452,12 +452,23 @@ impl Inner {
         plan: &NormalizedConfig,
         points: MutatePoints,
     ) -> std::result::Result<VerifiedMutation, Box<MutationFailure>> {
+        self.suppressions
+            .mutation(&identity.resource, |suppression| {
+                self.mutate_locked(identity, expected_current, plan, points, suppression)
+            })
+    }
+
+    fn mutate_locked(
+        &self,
+        identity: &ResourceIdentity,
+        expected_current: &PlatformSnapshot,
+        plan: &NormalizedConfig,
+        points: MutatePoints,
+        suppression: &mut Option<PlatformSnapshot>,
+    ) -> std::result::Result<VerifiedMutation, Box<MutationFailure>> {
         let resource = &identity.resource;
-        let state = self.suppressions.resource(resource);
-        let mut suppression = state.lock();
         let mut rollback = |produced| {
-            let residue =
-                self.rollback_locked(identity, produced, expected_current, &mut suppression);
+            let residue = self.rollback_locked(identity, produced, expected_current, suppression);
             if !points.suppress_events {
                 *suppression = None;
             }
@@ -583,8 +594,10 @@ impl Inner {
         proof: Option<PlatformSnapshot>,
         target: &PlatformSnapshot,
     ) -> MutationResidue {
-        let state = self.suppressions.resource(&identity.resource);
-        self.rollback_locked(identity, proof, target, &mut state.lock())
+        self.suppressions
+            .mutation(&identity.resource, |suppression| {
+                self.rollback_locked(identity, proof, target, suppression)
+            })
     }
 
     fn rollback_locked(
@@ -611,8 +624,10 @@ impl Inner {
         pending: &mut PendingRollback,
         after_restore: Option<TxPoint>,
     ) -> Result<Option<PlatformSnapshot>> {
-        let state = self.suppressions.resource(&identity.resource);
-        self.compensate_locked(identity, pending, after_restore, &mut state.lock())
+        self.suppressions
+            .mutation(&identity.resource, |suppression| {
+                self.compensate_locked(identity, pending, after_restore, suppression)
+            })
     }
 
     fn compensate_locked(
@@ -1496,7 +1511,13 @@ impl DnsManager {
         } else {
             ObservationHealth::Degraded {
                 detail: enforce.recovery.as_ref().map_or_else(
-                    || "native observation stopped".to_string(),
+                    || {
+                        if enforce.handle.as_ref().is_some_and(WatchHandle::is_running) {
+                            "native observation is resynchronizing".to_string()
+                        } else {
+                            "native observation stopped".to_string()
+                        }
+                    },
                     |recovery| recovery.error.clone(),
                 ),
             }
@@ -1539,9 +1560,9 @@ impl DnsManager {
     /// # Errors
     ///
     /// Returns [`Error::BackendUnavailable`] when the scope cannot be resolved
-    /// on this backend and [`Error::Platform`] when the OS read fails. NetworkManager
-    /// DNS server settings that include transport, port, or scope information
-    /// return [`Error::Unsupported`] because [`DnsConfig`] only carries IP addresses.
+    /// on this backend and [`Error::Platform`] when the OS read fails. Extended DNS
+    /// server settings on NetworkManager or systemd-resolved can return
+    /// [`Error::Unsupported`] because [`DnsConfig`] only carries IP addresses.
     /// Transactions still preserve the full native settings for restoration.
     pub fn snapshot(&self, scope: &DnsScope) -> Result<DnsConfig> {
         let resources = self
@@ -1681,10 +1702,11 @@ impl DnsManager {
     /// own internal observation alive while leases are active.
     ///
     /// Suppression compares authoritative state with this manager's completed
-    /// mutation snapshot on the coalescing worker. External changes remain visible
-    /// even immediately after a mutation. Native delivery can be incomplete;
-    /// check [`WatchHandle::is_active`] and resubscribe after interruption.
-    /// Enforce manages its own resubscription and authoritative rescan.
+    /// mutation snapshot on the coalescing worker. A backend that compares state
+    /// alone cannot distinguish an equivalent concurrent rewrite. Native
+    /// delivery can be incomplete. [`WatchHandle::is_active`] reports
+    /// interruptions. Linux D-Bus watches recover automatically, and Enforce
+    /// restarts stopped watches and rescans active resources.
     ///
     /// The callback must only publish or coalesce events; it must never
     /// perform expensive or mutating work. The returned [`WatchHandle`]
@@ -1693,25 +1715,27 @@ impl DnsManager {
     /// still requires it.
     pub fn watch(&self, callback: WatchCallback) -> Result<WatchHandle> {
         let inner = Arc::clone(&self.inner);
-        let verified: WatchCallback = Arc::new(move |event| {
-            if !inner.suppressions.suppresses(event, |ours| {
+        let coalescer = crate::watch::spawn_coalescer(
+            self.inner.backend.kind(),
+            Arc::clone(&inner.suppressions),
+            move |event, proof| {
                 let current = inner.backend.readback(event.resource()).ok()?;
-                Some(inner.backend.owns_current(ours, &current))
-            }) {
-                callback(event);
-            }
-        });
-        let coalescer =
-            crate::watch::spawn_coalescer(self.inner.backend.kind(), verified, COALESCE_WINDOW)?;
+                Some(inner.backend.owns_current(proof, &current))
+            },
+            callback,
+            COALESCE_WINDOW,
+        )?;
         let coalesced = coalescer.callback();
         let native = self.inner.backend.start_watch(coalesced)?;
         let flag = native.flag();
+        let recovering = native.recovering.clone();
         let delivery = Arc::clone(&coalescer.flag);
         let mut handle = WatchHandle::new(flag, move || {
             native.stop();
             coalescer.stop();
         });
         handle.delivery = Some(delivery);
+        handle.recovering = recovering;
         Ok(handle)
     }
     /// Flushes the OS DNS cache, when the backend supports it.
@@ -1981,7 +2005,7 @@ impl DnsManagerBuilder {
             journal,
             conflict_policy: self.conflict_policy,
             hook: Mutex::new(None),
-            suppressions: SuppressionRegistry::default(),
+            suppressions: Arc::default(),
             active: Mutex::new(HashMap::new()),
             lease_tokens: Mutex::new(HashMap::new()),
             reconciler: Arc::new(Reconciler::default()),
@@ -2102,41 +2126,6 @@ mod watch_tests {
             }
             FaultAction::Continue
         }
-    }
-
-    #[test]
-    fn suppression_keeps_its_proof_locked_through_readback() {
-        use crate::testing::{FakeDns, manager_for_testing};
-        use crate::watch::DnsEvent;
-
-        let dir = tempfile::tempdir().unwrap();
-        let fake = FakeDns::new();
-        let manager = manager_for_testing(
-            "watch-readback",
-            &dir.path().join("private"),
-            &fake,
-            Duration::from_secs(2),
-        )
-        .unwrap();
-        let config = DnsConfig::builder(DnsScope::Interface(crate::InterfaceSelector::Index(1)))
-            .nameserver("1.1.1.1".parse().unwrap())
-            .build()
-            .unwrap();
-        let lease = manager.apply(&config).unwrap();
-        let resource = &lease.resources()[0];
-        let event = DnsEvent::ResourceChanged {
-            resource: resource.clone(),
-        };
-        let gate = manager.inner.suppressions.resource(resource);
-        assert!(manager.inner.suppressions.suppresses(&event, |proof| {
-            assert!(
-                gate.try_lock().is_none(),
-                "a concurrent write could replace the proof"
-            );
-            let current = manager.inner.backend.readback(resource).unwrap();
-            Some(manager.inner.backend.owns_current(proof, &current))
-        }));
-        lease.restore().unwrap();
     }
 
     #[rstest::rstest]

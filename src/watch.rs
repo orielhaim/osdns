@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use std::thread;
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::capability::BackendKind;
 use crate::error::{Error, Result};
 use crate::ownership::ResourceId;
+use crate::platform::PlatformSnapshot;
 
 /// An observed change to a DNS resource.
 ///
@@ -65,7 +66,7 @@ pub type WatchCallback = Arc<dyn Fn(&DnsEvent) + Send + Sync>;
 ///
 /// ```no_run
 /// # use osdns::DnsManager;
-/// # use std::sync::Arc;
+/// # use std::sync::{Arc, Weak};
 /// # fn main() -> osdns::Result<()> {
 /// # let manager = DnsManager::builder().owner("io.example.agent").build()?;
 /// let watch = manager.watch(Arc::new(|event| println!("{event:?}")))?;
@@ -77,6 +78,7 @@ pub type WatchCallback = Arc<dyn Fn(&DnsEvent) + Send + Sync>;
 pub struct WatchHandle {
     flag: Arc<AtomicBool>,
     pub(crate) delivery: Option<Arc<AtomicBool>>,
+    pub(crate) recovering: Option<Arc<AtomicBool>>,
     cancel: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -86,13 +88,22 @@ impl WatchHandle {
         Self {
             flag,
             delivery: None,
+            recovering: None,
             cancel: Mutex::new(Some(Box::new(cancel))),
         }
     }
 
-    /// Whether the watch is still running. A watch that reconnects can remain
-    /// active during an interruption. Worker termination deactivates the handle.
+    /// Whether the watch is running and receiving changes. Returns false
+    /// during a known interruption, including a backend's automatic recovery.
     pub fn is_active(&self) -> bool {
+        self.is_running()
+            && !self
+                .recovering
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
         !self.flag.load(Ordering::Acquire)
             && !self
                 .delivery
@@ -142,53 +153,258 @@ impl fmt::Debug for WatchHandle {
     }
 }
 
-type MutationState = Mutex<Option<crate::platform::PlatformSnapshot>>;
+const MAX_RECENT_PROOFS: usize = 256;
+const PROOF_WINDOW: Duration = Duration::from_millis(500);
+
+type Gates = Mutex<HashMap<ResourceId, Weak<MutationGate>>>;
+
+#[derive(Debug)]
+struct MutationGate {
+    resource: ResourceId,
+    gates: Weak<Gates>,
+    lock: Mutex<()>,
+    generation: AtomicU64,
+}
+
+impl Drop for MutationGate {
+    fn drop(&mut self) {
+        if let Some(gates) = self.gates.upgrade() {
+            let mut gates = gates.lock();
+            if gates
+                .get(&self.resource)
+                .is_some_and(|gate| gate.strong_count() == 0)
+            {
+                gates.remove(&self.resource);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Proof {
+    gate: Arc<MutationGate>,
+    generation: u64,
+    verified: Mutex<Option<PlatformSnapshot>>,
+    delivered: Mutex<HashSet<u64>>,
+}
+
+#[derive(Debug)]
+struct Candidate {
+    proof: Arc<Proof>,
+    started: Instant,
+    // Expiry limits admission. Notifications already queued retain their proof.
+    expires: Option<Instant>,
+    watch_limit: u64,
+}
+
+#[derive(Debug, Default)]
+struct Admissions {
+    watches: usize,
+    next_watch: u64,
+    candidates: HashMap<ResourceId, Candidate>,
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct SuppressionRegistry {
-    entries: Mutex<HashMap<ResourceId, Arc<MutationState>>>,
+    gates: Arc<Gates>,
+    admissions: Mutex<Admissions>,
 }
 
 impl SuppressionRegistry {
-    pub(crate) fn resource(&self, resource: &ResourceId) -> Arc<MutationState> {
-        Arc::clone(self.entries.lock().entry(resource.clone()).or_default())
+    fn gate(&self, resource: &ResourceId) -> Arc<MutationGate> {
+        let mut gates = self.gates.lock();
+        let entry = gates.entry(resource.clone()).or_default();
+        if let Some(gate) = entry.upgrade() {
+            return gate;
+        }
+        let gate = Arc::new(MutationGate {
+            resource: resource.clone(),
+            gates: Arc::downgrade(&self.gates),
+            lock: Mutex::new(()),
+            generation: AtomicU64::new(0),
+        });
+        *entry = Arc::downgrade(&gate);
+        gate
     }
 
-    pub(crate) fn suppresses(
+    pub(crate) fn mutation<T>(
         &self,
-        event: &DnsEvent,
-        owns_current: impl FnOnce(&crate::platform::PlatformSnapshot) -> Option<bool>,
-    ) -> bool {
-        let state = self.entries.lock().get(event.resource()).cloned();
-        let Some(state) = state else { return false };
-        let mut verified = state.lock();
+        resource: &ResourceId,
+        run: impl FnOnce(&mut Option<PlatformSnapshot>) -> T,
+    ) -> T {
+        let gate = self.gate(resource);
+        let _guard = gate.lock.lock();
+        let mut publication = {
+            let mut state = self.admissions.lock();
+            let generation = gate.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            (state.watches != 0).then(|| {
+                let proof = Arc::new(Proof {
+                    gate: Arc::clone(&gate),
+                    generation,
+                    verified: Mutex::new(None),
+                    delivered: Mutex::new(HashSet::new()),
+                });
+                let watch_limit = state.next_watch;
+                state.candidates.insert(
+                    resource.clone(),
+                    Candidate {
+                        proof: Arc::clone(&proof),
+                        started: Instant::now(),
+                        expires: None,
+                        watch_limit,
+                    },
+                );
+                Publication {
+                    registry: self,
+                    proof,
+                    verified: None,
+                }
+            })
+        };
+        let mut verified = None;
+        let result = run(&mut verified);
+        if let Some(publication) = &mut publication {
+            publication.verified = verified;
+        }
+        result
+    }
+
+    fn admit(&self, event: &DnsEvent, watch: u64, now: Instant) -> Option<Arc<Proof>> {
+        let resource = event.resource();
         if matches!(event, DnsEvent::ResourceRemoved { .. }) {
-            *verified = None;
+            // Invalidate pending notifications even when their admission window already closed.
+            let gate = self.gates.lock().get(resource).and_then(Weak::upgrade);
+            if let Some(gate) = gate {
+                let mut state = self.admissions.lock();
+                gate.generation.fetch_add(1, Ordering::AcqRel);
+                state.candidates.remove(resource);
+            }
+            return None;
+        }
+        let state = self.admissions.lock();
+        let candidate = state.candidates.get(resource)?;
+        (watch < candidate.watch_limit
+            && now >= candidate.started
+            && candidate.expires.is_none_or(|expires| now < expires)
+            && !candidate.proof.delivered.lock().contains(&watch))
+        .then(|| Arc::clone(&candidate.proof))
+    }
+
+    fn prune(&self, now: Instant) {
+        self.admissions
+            .lock()
+            .candidates
+            .retain(|_, candidate| candidate.expires.is_none_or(|expires| now < expires));
+    }
+
+    fn register(self: &Arc<Self>) -> WatchRegistration {
+        let mut state = self.admissions.lock();
+        let id = state.next_watch;
+        state.next_watch += 1;
+        state.watches += 1;
+        WatchRegistration {
+            registry: Arc::clone(self),
+            id,
+        }
+    }
+}
+
+struct Publication<'a> {
+    registry: &'a SuppressionRegistry,
+    proof: Arc<Proof>,
+    verified: Option<PlatformSnapshot>,
+}
+
+impl Drop for Publication<'_> {
+    fn drop(&mut self) {
+        let mut state = self.registry.admissions.lock();
+        let resource = &self.proof.gate.resource;
+        let Some(candidate) = state.candidates.get_mut(resource) else {
+            return;
+        };
+        if !Arc::ptr_eq(&candidate.proof, &self.proof) {
+            return;
+        }
+        if let Some(verified) = self.verified.take() {
+            *self.proof.verified.lock() = Some(verified);
+            candidate.expires = Some(Instant::now() + PROOF_WINDOW);
+            if state.candidates.len() > MAX_RECENT_PROOFS
+                && let Some(oldest) = state
+                    .candidates
+                    .iter()
+                    .filter_map(|(resource, candidate)| {
+                        candidate.expires.map(|expires| (resource, expires))
+                    })
+                    .min_by_key(|(_, expires)| *expires)
+                    .map(|(resource, _)| resource.clone())
+            {
+                state.candidates.remove(&oldest);
+            }
+        } else {
+            state.candidates.remove(resource);
+        }
+    }
+}
+
+struct WatchRegistration {
+    registry: Arc<SuppressionRegistry>,
+    id: u64,
+}
+
+impl Drop for WatchRegistration {
+    fn drop(&mut self) {
+        let mut state = self.registry.admissions.lock();
+        state.watches -= 1;
+        if state.watches == 0 {
+            state.candidates.clear();
+        }
+    }
+}
+
+impl Proof {
+    fn suppresses(
+        &self,
+        watch: u64,
+        owns_current: impl FnOnce(&PlatformSnapshot) -> Option<bool>,
+    ) -> bool {
+        let _guard = self.gate.lock.lock();
+        if self.gate.generation.load(Ordering::Acquire) != self.generation {
             return false;
         }
-        match verified.as_ref().and_then(owns_current) {
-            Some(true) => true,
+        let mut verified = self.verified.lock();
+        let Some(snapshot) = verified.as_ref() else {
+            return false;
+        };
+        match owns_current(snapshot) {
+            Some(true) if self.gate.generation.load(Ordering::Acquire) == self.generation => {
+                self.delivered.lock().insert(watch);
+                true
+            }
             Some(false) => {
                 *verified = None;
                 false
             }
-            None => false,
+            _ => false,
         }
     }
 }
 
-/// Wraps a callback so bursts of events for the same resource coalesce into
-/// a single delivery.
-///
-/// The returned callback replaces the latest pending event for its resource
-/// and signals a capacity-one wake channel with `try_send`. A dedicated
-/// thread flushes the latest events at the end of each bounded `window`.
+struct PendingEvent {
+    event: DnsEvent,
+    proof: Option<Arc<Proof>>,
+    removed: bool,
+}
+
 pub(crate) fn spawn_coalescer(
     kind: BackendKind,
+    registry: Arc<SuppressionRegistry>,
+    owns_current: impl Fn(&DnsEvent, &PlatformSnapshot) -> Option<bool> + Send + 'static,
     callback: WatchCallback,
     window: Duration,
 ) -> Result<Coalescer> {
-    let pending = Arc::new(Mutex::new(HashMap::<ResourceId, DnsEvent>::new()));
+    let watch = registry.register();
+    let watch_id = watch.id;
+    let pending = Arc::new(Mutex::new(HashMap::<ResourceId, PendingEvent>::new()));
     let worker_pending = Arc::clone(&pending);
     let (wake, rx) = mpsc::sync_channel::<()>(1);
     let flag = Arc::new(AtomicBool::new(false));
@@ -197,9 +413,19 @@ pub(crate) fn spawn_coalescer(
         .name("osdns-watch-coalescer".to_string())
         .spawn(move || {
             let _lifetime = WatchWorker(Arc::clone(&worker_flag));
-            while rx.recv().is_ok() {
+            let mut prune_at = Instant::now() + PROOF_WINDOW;
+            loop {
                 if worker_flag.load(Ordering::Acquire) {
                     break;
+                }
+                match rx.recv_timeout(prune_at.saturating_duration_since(Instant::now())) {
+                    Ok(()) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        watch.registry.prune(Instant::now());
+                        prune_at = Instant::now() + PROOF_WINDOW;
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
                 let deadline = Instant::now() + window;
                 loop {
@@ -210,14 +436,26 @@ pub(crate) fn spawn_coalescer(
                     match rx.recv_timeout(remaining) {
                         Ok(()) if worker_flag.load(Ordering::Acquire) => return,
                         Ok(()) => {}
-                        Err(mpsc::RecvTimeoutError::Timeout) => break,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            flush(&callback, &worker_pending, &worker_flag);
-                            return;
-                        }
+                        Err(
+                            mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected,
+                        ) => break,
                     }
                 }
-                flush(&callback, &worker_pending, &worker_flag);
+                let pending = std::mem::take(&mut *worker_pending.lock());
+                for PendingEvent { event, proof, .. } in pending.into_values() {
+                    if worker_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if !proof.is_some_and(|proof| {
+                        proof.suppresses(watch.id, |snapshot| owns_current(&event, snapshot))
+                    }) {
+                        callback(&event);
+                    }
+                }
+                if Instant::now() >= prune_at {
+                    watch.registry.prune(Instant::now());
+                    prune_at = Instant::now() + PROOF_WINDOW;
+                }
             }
         })
         .map_err(|e| Error::Platform {
@@ -230,9 +468,20 @@ pub(crate) fn spawn_coalescer(
         if callback_flag.load(Ordering::Acquire) {
             return;
         }
-        pending
-            .lock()
-            .insert(event.resource().clone(), event.clone());
+        let arrived = Instant::now();
+        let mut pending = pending.lock();
+        let proof = registry.admit(event, watch_id, arrived);
+        let queued = pending
+            .entry(event.resource().clone())
+            .or_insert_with(|| PendingEvent {
+                event: event.clone(),
+                proof: None,
+                removed: false,
+            });
+        queued.event.clone_from(event);
+        queued.removed |= matches!(event, DnsEvent::ResourceRemoved { .. });
+        queued.proof = proof.filter(|_| !queued.removed);
+        drop(pending);
         let _ = callback_wake.try_send(());
     });
     Ok(Coalescer {
@@ -277,26 +526,90 @@ impl Drop for Coalescer {
     }
 }
 
-fn flush(
-    callback: &WatchCallback,
-    shared: &Mutex<HashMap<ResourceId, DnsEvent>>,
-    flag: &AtomicBool,
-) {
-    let pending = {
-        let mut shared = shared.lock();
-        std::mem::take(&mut *shared)
-    };
-    for event in pending.values() {
-        if flag.load(Ordering::Acquire) {
-            break;
-        }
-        callback(event);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "test-util")]
+    #[test]
+    fn pending_proofs_outlive_admission_without_leaving_resource_entries() {
+        use crate::platform::{Backend, fake::FakeBackend};
+
+        let registry = Arc::new(SuppressionRegistry::default());
+        let watch = registry.register();
+        let resource = ResourceId::new("fake:interface:1").unwrap();
+        let event = DnsEvent::ResourceChanged {
+            resource: resource.clone(),
+        };
+        let before = Instant::now() - Duration::from_secs(1);
+        registry.mutation(&resource, |proof| {
+            *proof = Some(FakeBackend::new().capture(&resource).unwrap());
+        });
+        let now = Instant::now();
+        assert!(registry.admit(&event, watch.id, before).is_none());
+        let late_watch = registry.register();
+        assert!(registry.admit(&event, late_watch.id, now).is_none());
+        let pending = registry.admit(&event, watch.id, now).unwrap();
+        let expired = now + PROOF_WINDOW;
+        assert!(registry.admit(&event, watch.id, expired).is_none());
+        registry.prune(expired);
+        assert!(registry.admissions.lock().candidates.is_empty());
+
+        let gate = registry.gate(&resource);
+        assert!(Arc::ptr_eq(&gate, &pending.gate));
+        assert!(pending.suppresses(watch.id, |_| {
+            assert!(gate.lock.try_lock().is_none());
+            Some(true)
+        }));
+        registry.admit(
+            &DnsEvent::ResourceRemoved {
+                resource: resource.clone(),
+            },
+            watch.id,
+            expired,
+        );
+        assert!(!pending.suppresses(watch.id, |_| panic!("removed proof was consulted")));
+        assert!(Arc::ptr_eq(&gate, &registry.gate(&resource)));
+        drop((gate, pending));
+        assert!(registry.gates.lock().is_empty());
+    }
+
+    #[cfg(feature = "test-util")]
+    #[test]
+    fn a_verified_notification_cannot_hide_later_equivalent_notifications() {
+        use crate::platform::{Backend, fake::FakeBackend};
+
+        let registry = Arc::new(SuppressionRegistry::default());
+        let first = registry.register();
+        let second = registry.register();
+        let resource = ResourceId::new("fake:interface:1").unwrap();
+        let event = DnsEvent::ResourceChanged {
+            resource: resource.clone(),
+        };
+        registry.mutation(&resource, |proof| {
+            *proof = Some(FakeBackend::unconditional().capture(&resource).unwrap());
+        });
+        let now = Instant::now();
+        let proof = registry.admit(&event, first.id, now).unwrap();
+        assert!(proof.suppresses(first.id, |_| Some(true)));
+        assert!(registry.admit(&event, first.id, now).is_none());
+        let proof = registry.admit(&event, second.id, now).unwrap();
+        assert!(proof.suppresses(second.id, |_| Some(true)));
+        assert!(registry.admit(&event, second.id, now).is_none());
+    }
+
+    #[test]
+    fn unwinding_a_mutation_releases_its_candidate_and_gate() {
+        let registry = Arc::new(SuppressionRegistry::default());
+        let _watch = registry.register();
+        let resource = ResourceId::new("fake:watch-state").unwrap();
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            registry.mutation(&resource, |_| panic!("injected failure"));
+        }));
+        assert!(failure.is_err());
+        assert!(registry.admissions.lock().candidates.is_empty());
+        assert!(registry.gates.lock().is_empty());
+    }
 
     #[test]
     fn coalescer_delivers_the_last_event_from_a_burst() {
@@ -305,6 +618,8 @@ mod tests {
         let blocked = Mutex::new(blocked);
         let coalescer = spawn_coalescer(
             BackendKind::Fake,
+            Arc::default(),
+            |_, _| None,
             Arc::new(move |event| {
                 sent.send(event.clone()).unwrap();
                 blocked.lock().recv_timeout(Duration::from_secs(2)).unwrap();
@@ -341,6 +656,8 @@ mod tests {
     fn coalescer_stop_does_not_depend_on_sender_release() {
         let coalescer = spawn_coalescer(
             BackendKind::Fake,
+            Arc::default(),
+            |_, _| None,
             Arc::new(|_| {}),
             Duration::from_millis(5),
         )

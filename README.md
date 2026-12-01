@@ -32,24 +32,31 @@ If another actor changes the resource, `osdns` does not blindly restore an old s
 
 ## Supported platforms
 
-| Platform | Backend                 | DNS                     | Split DNS         | Watching                           |
-| -------- | ----------------------- | ----------------------- | ----------------- | ---------------------------------- |
-| Linux    | systemd-resolved        | per-link                | routing domains   | D-Bus                              |
-| Linux    | NetworkManager          | per-interface           | backend-dependent | D-Bus                              |
-| Linux    | Openresolv (`resolvconf`) | global source record  | no                | state-directory events             |
-| Linux    | `/etc/resolv.conf`        | global                | no                | inotify                            |
-| FreeBSD  | Openresolv (`resolvconf`) | global source record  | no                | kqueue via `notify`                |
-| FreeBSD  | `/etc/resolv.conf`        | global, unmanaged only | no                | kqueue via `notify`                |
-| NetBSD   | Openresolv (`resolvconf`) | global source record  | no                | kqueue via `notify`                |
-| NetBSD   | `/etc/resolv.conf`        | global, unmanaged only | no                | kqueue via `notify`                |
-| Windows  | IP Helper               | per-interface IPv4/IPv6 | NRPT              | IP Helper + registry notifications |
-| macOS    | SystemConfiguration     | per-service             | `/etc/resolver`   | SCDynamicStore + FSEvents          |
+| Platform | Backend                   | DNS                     | Split DNS         | Watching                           |
+| -------- | ------------------------- | ----------------------- | ----------------- | ---------------------------------- |
+| Linux    | systemd-resolved          | per-link                | routing domains   | D-Bus                              |
+| Linux    | NetworkManager            | per-interface           | backend-dependent | D-Bus                              |
+| Linux    | Openresolv (`resolvconf`) | global source record    | no                | state-directory events             |
+| Linux    | `/etc/resolv.conf`        | global                  | no                | inotify                            |
+| FreeBSD  | Openresolv (`resolvconf`) | global source record    | no                | kqueue via `notify`                |
+| FreeBSD  | `/etc/resolv.conf`        | global, unmanaged only  | no                | kqueue via `notify`                |
+| NetBSD   | Openresolv (`resolvconf`) | global source record    | no                | kqueue via `notify`                |
+| NetBSD   | `/etc/resolv.conf`        | global, unmanaged only  | no                | kqueue via `notify`                |
+| Windows  | IP Helper                 | per-interface IPv4/IPv6 | NRPT              | IP Helper + registry notifications |
+| macOS    | SystemConfiguration       | per-service             | `/etc/resolver`   | SCDynamicStore + FSEvents          |
 
 Backend selection is based on live DNS ownership, not on installed programs. The `BackendKind::Resolvconf` backend is specifically Openresolv's `resolvconf(8)` implementation; it requires Openresolv 3.12 or newer, parses and verifies the Openresolv version and key store before use, and rejects passthrough mode. Classic Debian `resolvconf` is rejected rather than treated as compatible. On BSD, an exact Openresolv signature in `/etc/resolv.conf` is also required before osdns will use the backend. The key store must be identifiable through its standard state directories; custom `state_dir` layouts and complex or ambiguous `resolvconf.conf` shell syntax fail closed because osdns never sources that file.
 
 Openresolv records feed one libc-global resolver. They are not per-interface routes, so `per_interface_dns` and `split_dns` are false. BSD interface enumeration is informational; `DnsScope::Interface` is unsupported. `snapshot(Global)` reports the effective generated libc resolver state, including contributions from all Openresolv records; the owner-tagged source record remains private transaction state. The active libc file must contain the requested values after apply; changes to that file or another Openresolv record are treated as global external changes. FreeBSD and NetBSD libc limits of three nameservers and six search domains are checked before mutation; the search-list limit is 256 characters on FreeBSD and 1024 on NetBSD.
 
 Direct BSD `/etc/resolv.conf` mutation is limited to an unmanaged, single-link regular file. Symlinks, generated files, hard links, file flags, ACLs, and extended attributes are refused rather than stripped or replaced unsafely. Linux direct mutation preserves the captured mode and owner, and refuses hard links and extended attributes it cannot preserve. Neither direct backend provides atomic comparison against concurrent privileged edits.
+
+systemd-resolved preserves custom DNS server ports and TLS names in its native
+snapshots. NetworkManager preserves extended `dns-data` entries. If a current
+server list cannot be represented as IP addresses alone, `snapshot()` returns
+`Error::Unsupported`; transactions can still preserve and restore those native
+settings. Older systemd-resolved journals that could have omitted port and TLS
+name data are retained when safe recovery cannot be established.
 
 Platform capabilities are exposed at runtime through `DnsManager::capabilities()`.
 
@@ -159,10 +166,10 @@ let config = DnsConfig::builder(DnsScope::Interface(
 
 The exact mechanism depends on the active backend:
 
-* systemd-resolved routing domains on Linux;
-* NetworkManager DNS routing where supported;
-* NRPT rules on Windows;
-* scoped `/etc/resolver/<domain>` resolvers on macOS.
+- systemd-resolved routing domains on Linux;
+- NetworkManager DNS routing where supported;
+- NRPT rules on Windows;
+- scoped `/etc/resolver/<domain>` resolvers on macOS.
 
 Openresolv's private-key mode is not exposed as split DNS. It requires a separately configured local resolver and does not change the semantics of libc's global resolver.
 
@@ -294,13 +301,13 @@ observability hooks and are not required for Enforce.
 
 The reconciler:
 
-* waits for stable authoritative state;
-* coalesces repeated events;
-* distinguishes our own changes from external changes by read-back;
-* rebases the lease onto the new external state;
-* reapplies the desired overlay transactionally;
-* updates the durable journal;
-* uses bounded retries and a feedback-loop circuit breaker.
+- waits for stable authoritative state;
+- coalesces repeated events;
+- distinguishes our own changes from external changes by read-back;
+- rebases the lease onto the new external state;
+- reapplies the desired overlay transactionally;
+- updates the durable journal;
+- uses bounded retries and a feedback-loop circuit breaker.
 
 Restoring a rebased lease returns to the new external base, not the state that existed when the original lease was created.
 
@@ -325,11 +332,13 @@ Watchers use native platform notifications.
 
 `osdns` does not poll DNS configuration.
 
-Public events are coalesced and compared with authoritative state on a worker.
-Only state still matching this manager's completed mutation is suppressed;
-external changes during the coalescing window remain visible.
-`WatchHandle::is_active()` reports native observation interruption. Public callers
-resubscribe; Enforce resubscribes with backoff and rescans active resources.
+Public events are coalesced and checked against authoritative state on a worker.
+Only notifications received during or shortly after a verified mutation can be
+suppressed. Backends that compare DNS values alone cannot distinguish a concurrent
+equivalent rewrite from the mutation's own notification.
+`WatchHandle::is_active()` reports interruption, including incomplete D-Bus
+recovery. The Linux D-Bus watches retry automatically. Enforce resubscribes
+to stopped watches with backoff and rescans active resources.
 `observation_health()` and `pending_reconciliation()` expose internal Enforce health.
 Transient errors continue scheduled retries rather than abandoning enforcement.
 
@@ -447,7 +456,7 @@ DNS configuration alone is not a DNS leak-prevention mechanism. Applications tha
 
 Licensed under either of:
 
-* Apache License, Version 2.0
-* MIT License
+- Apache License, Version 2.0
+- MIT License
 
 at your option.

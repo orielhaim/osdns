@@ -54,6 +54,16 @@ inside_fixture() {
 }
 
 case "$1" in
+    hide-interface-scan)
+        inside_fixture
+        mount -t tmpfs tmpfs /sys/class
+        exit
+        ;;
+    restore-interface-scan)
+        inside_fixture
+        umount /sys/class
+        exit
+        ;;
     resolved-use-stub)
         inside_fixture
         ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf

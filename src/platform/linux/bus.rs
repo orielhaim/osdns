@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_lite::future;
 use ordered_stream::{Join, OrderedStreamExt, join};
@@ -107,6 +107,7 @@ struct Subscription {
 pub(super) enum Change {
     Resource(ResourceId),
     Resync,
+    OwnerChanged,
     Disconnected,
 }
 
@@ -134,6 +135,7 @@ impl Subscription {
             .member("PropertiesChanged")
             .path_namespace(path)
             .build()?;
+        let properties = MessageStream::for_match_rule(rule, &conn, None).await?;
         let (owner, owner_snapshot) =
             match bus.inner().call_method("GetNameOwner", &(service,)).await {
                 Ok(reply) => (
@@ -147,7 +149,6 @@ impl Subscription {
                 }
                 Err(error) => return Err(error),
             };
-        let properties = MessageStream::for_match_rule(rule, &conn, None).await?;
         Ok(Self {
             conn,
             messages: join(owners, properties),
@@ -158,9 +159,10 @@ impl Subscription {
 
     async fn next(
         &mut self,
+        resyncing: bool,
         change: &mut impl AsyncFnMut(&Connection, &OwnedUniqueName, Message) -> Result<Option<Change>>,
-    ) -> Change {
-        while let Some(Ok(message)) = self.messages.next().await {
+    ) -> Option<Change> {
+        if let Some(Ok(message)) = self.messages.next().await {
             if message
                 .header()
                 .sender()
@@ -171,13 +173,11 @@ impl Subscription {
                     .owner_snapshot
                     .is_some_and(|snapshot| position <= snapshot)
                 {
-                    continue;
+                    return None;
                 }
-                let Some(signal) = NameOwnerChanged::from_message(message) else {
-                    continue;
-                };
+                let signal = NameOwnerChanged::from_message(message)?;
                 let Ok(args) = signal.args() else {
-                    return Change::Disconnected;
+                    return Some(Change::Disconnected);
                 };
                 let owner = args
                     .new_owner()
@@ -185,25 +185,19 @@ impl Subscription {
                     .map(|owner| owner.to_owned().into());
                 if owner != self.owner {
                     self.owner = owner;
-                    if self.owner.is_some() {
-                        return Change::Resync;
-                    }
+                    return Some(Change::OwnerChanged);
                 }
-                continue;
+                return None;
             }
-            let Some(owner) = self.owner.as_ref() else {
-                continue;
-            };
-            if message.header().sender() != Some(&**owner) {
-                continue;
+            let owner = self.owner.as_ref()?;
+            if resyncing || message.header().sender() != Some(&**owner) {
+                return None;
             }
-            match change(&self.conn, owner, message).await {
-                Ok(Some(change)) => return change,
-                Ok(None) => continue,
-                Err(_) => return Change::Resync,
-            }
+            return change(&self.conn, owner, message)
+                .await
+                .unwrap_or(Some(Change::Resync));
         }
-        Change::Disconnected
+        Some(Change::Disconnected)
     }
 }
 
@@ -219,6 +213,8 @@ pub(super) fn watch(
 ) -> Result<WatchHandle> {
     let flag = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(Event::new());
+    let recovering = Arc::new(AtomicBool::new(true));
+    let worker_recovering = Arc::clone(&recovering);
     let worker_flag = Arc::clone(&flag);
     let worker_stop = Arc::clone(&stopped);
     let (ready, started) = mpsc::sync_channel(1);
@@ -236,85 +232,116 @@ pub(super) fn watch(
             let initial = block_on(Subscription::open(service, path))
                 .map_err(|error| Error::platform(kind, error))
                 .and_then(|subscription| Ok((subscription, scan()?)));
-            let (mut subscription, mut known) = match initial {
+            let (subscription, mut known) = match initial {
                 Ok(initial) => initial,
                 Err(error) => {
                     let _ = ready.send(Err(error));
                     return;
                 }
             };
+            worker_recovering.store(subscription.owner.is_none(), Ordering::Release);
             if ready.send(Ok(())).is_err() {
                 return;
             }
+            let mut subscription = Some(subscription);
+            let mut retry: Option<Instant> = None;
+            let mut delay = RETRY_INITIAL;
             loop {
-                match block_on(future::or(
+                let next = block_on(future::or(
                     async {
                         cancelled.as_mut().await;
                         None
                     },
-                    async { Some(subscription.next(&mut change).await) },
-                )) {
+                    future::or(
+                        async {
+                            let Some(at) = retry else {
+                                return future::pending().await;
+                            };
+                            let runtime = SharedRuntime::current().ok()?;
+                            runtime
+                                .sleep(at.saturating_duration_since(Instant::now()))
+                                .await;
+                            Some(Wake::Retry)
+                        },
+                        async {
+                            let Some(subscription) = &mut subscription else {
+                                return future::pending().await;
+                            };
+                            Some(Wake::Signal(
+                                subscription.next(retry.is_some(), &mut change).await,
+                            ))
+                        },
+                    ),
+                ));
+                match next {
                     None => return,
-                    Some(Change::Resource(resource)) => {
+                    Some(Wake::Signal(Some(Change::Resource(resource)))) => {
                         known.insert(resource.clone());
                         callback(&DnsEvent::ResourceChanged { resource });
-                        continue;
                     }
-                    Some(Change::Resync) => {}
-                    Some(Change::Disconnected) => {
-                        drop(subscription);
-                        let replacement = block_on(future::or(
-                            async {
-                                cancelled.as_mut().await;
-                                None
-                            },
-                            async {
-                                let runtime = SharedRuntime::current().ok()?;
-                                let mut delay = Duration::from_millis(100);
-                                loop {
-                                    runtime.sleep(delay).await;
-                                    if let Ok(subscription) =
-                                        Subscription::open(service, path).await
-                                    {
-                                        return Some(subscription);
-                                    }
-                                    delay = (delay * 2).min(Duration::from_secs(5));
+                    Some(Wake::Signal(None)) => {}
+                    Some(Wake::Signal(Some(Change::Disconnected))) => {
+                        worker_recovering.store(true, Ordering::Release);
+                        subscription = None;
+                        retry = Some(Instant::now() + RETRY_INITIAL);
+                        delay = RETRY_INITIAL;
+                    }
+                    Some(Wake::Signal(Some(Change::OwnerChanged))) => {
+                        worker_recovering.store(true, Ordering::Release);
+                        retry = subscription
+                            .as_ref()
+                            .filter(|s| s.owner.is_some())
+                            .map(|_| Instant::now());
+                        delay = RETRY_INITIAL;
+                    }
+                    Some(Wake::Signal(Some(Change::Resync))) => {
+                        worker_recovering.store(true, Ordering::Release);
+                        retry.get_or_insert_with(Instant::now);
+                    }
+                    Some(Wake::Retry) => {
+                        if subscription.is_none() {
+                            match block_on(future::or(
+                                async {
+                                    cancelled.as_mut().await;
+                                    None
+                                },
+                                async { Some(Subscription::open(service, path).await) },
+                            )) {
+                                None => return,
+                                Some(Ok(replacement)) => {
+                                    subscription = Some(replacement);
+                                    delay = RETRY_INITIAL;
                                 }
-                            },
-                        ));
-                        let Some(replacement) = replacement else {
-                            return;
-                        };
-                        subscription = replacement;
-                        if subscription.owner.is_none() {
+                                Some(Err(_)) => {
+                                    schedule_retry(&mut retry, &mut delay);
+                                    continue;
+                                }
+                            }
+                        }
+                        if subscription.as_ref().is_some_and(|s| s.owner.is_none()) {
+                            retry = None;
                             continue;
                         }
+                        let Ok(current) = scan() else {
+                            schedule_retry(&mut retry, &mut delay);
+                            continue;
+                        };
+                        for resource in known.union(&current) {
+                            if worker_flag.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let resource = resource.clone();
+                            if current.contains(&resource) {
+                                callback(&DnsEvent::ResourceChanged { resource });
+                            } else {
+                                callback(&DnsEvent::ResourceRemoved { resource });
+                            }
+                        }
+                        known = current;
+                        retry = None;
+                        delay = RETRY_INITIAL;
+                        worker_recovering.store(false, Ordering::Release);
                     }
-                }
-                let current = scan().ok();
-                for resource in known.iter().chain(
-                    current
-                        .iter()
-                        .flat_map(|current| current.difference(&known)),
-                ) {
-                    if worker_flag.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if current
-                        .as_ref()
-                        .is_some_and(|current| !current.contains(resource))
-                    {
-                        callback(&DnsEvent::ResourceRemoved {
-                            resource: resource.clone(),
-                        });
-                    } else {
-                        callback(&DnsEvent::ResourceChanged {
-                            resource: resource.clone(),
-                        });
-                    }
-                }
-                if let Some(current) = current {
-                    known = current;
                 }
             }
         })
@@ -329,8 +356,22 @@ pub(super) fn watch(
         let _ = worker.join();
         return Err(error);
     }
-    Ok(WatchHandle::new(flag, move || {
+    let mut handle = WatchHandle::new(flag, move || {
         stopped.notify(1);
         let _ = worker.join();
-    }))
+    });
+    handle.recovering = Some(recovering);
+    Ok(handle)
+}
+
+const RETRY_INITIAL: Duration = Duration::from_millis(100);
+
+enum Wake {
+    Signal(Option<Change>),
+    Retry,
+}
+
+fn schedule_retry(retry: &mut Option<Instant>, delay: &mut Duration) {
+    *retry = Some(Instant::now() + *delay);
+    *delay = (*delay * 2).min(Duration::from_secs(5));
 }

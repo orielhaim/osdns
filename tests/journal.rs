@@ -16,7 +16,10 @@ use serde_json::json;
 #[case("duplicate")]
 #[case("phase")]
 #[case("before_resource")]
+#[case("identity_resource")]
+#[case("applied_resource")]
 #[case("backend")]
+#[case("identity_backend")]
 #[case("identity_data")]
 fn inconsistent_record_claims_fail_before_native_mutation(#[case] corruption: &str) {
     let fixture = new_fixture("journal-claims");
@@ -52,7 +55,13 @@ fn inconsistent_record_claims_fail_before_native_mutation(#[case] corruption: &s
         }
         "phase" => record["phase"] = json!("HalfDone"),
         "before_resource" => record["before"]["resource"] = json!(IFACE2),
+        "identity_resource" => record["identity"]["resource"] = json!(IFACE2),
+        "applied_resource" => record["applied"]["resource"] = json!(IFACE2),
         "backend" => record["backend"] = json!("systemd-resolved"),
+        "identity_backend" => {
+            record["identity"]["backend"] = json!("windows-ip-helper");
+            record["identity"]["data"] = json!(null);
+        }
         "identity_data" => record["identity"]["data"] = json!({ "incarnation": "not-a-number" }),
         _ => unreachable!(),
     }
@@ -69,7 +78,8 @@ fn inconsistent_record_claims_fail_before_native_mutation(#[case] corruption: &s
         "invalid_owner" => "owner",
         "duplicate" => "multiple records claim one resource",
         "phase" => "unknown variant `HalfDone`",
-        "before_resource" | "backend" => "different resources or backends",
+        "before_resource" | "identity_resource" | "applied_resource" | "backend"
+        | "identity_backend" => "different resources or backends",
         "identity_data" => "invalid type: string",
         _ => unreachable!(),
     };

@@ -1,5 +1,4 @@
 use std::fs::File;
-use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
@@ -38,7 +37,10 @@ trait Resolve1Manager {
     fn get_link(&self, ifindex: i32) -> zbus::Result<OwnedObjectPath>;
 
     #[zbus(name = "SetLinkDNS")]
-    fn set_link_dns(&self, ifindex: i32, addresses: &[(i32, Vec<u8>)]) -> zbus::Result<()>;
+    fn set_link_dns(&self, ifindex: i32, addresses: &[DnsServer]) -> zbus::Result<()>;
+
+    #[zbus(name = "SetLinkDNSEx")]
+    fn set_link_dns_ex(&self, ifindex: i32, addresses: &[DnsServerEx]) -> zbus::Result<()>;
 
     fn set_link_domains(&self, ifindex: i32, domains: &[(String, bool)]) -> zbus::Result<()>;
 
@@ -52,19 +54,77 @@ trait Resolve1Manager {
 
 const LINK_INTERFACE: &str = "org.freedesktop.resolve1.Link";
 
+type DnsServer = (i32, Vec<u8>);
+type DnsServerEx = (i32, Vec<u8>, u16, String);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+enum ResolvedDns {
+    Legacy(Vec<DnsServer>),
+    Extended(Vec<DnsServerEx>),
+    // Older journals did not record whether DNS was a lossy projection of DNSEx.
+    #[serde(untagged)]
+    Unverified(Vec<DnsServer>),
+}
+
+impl ResolvedDns {
+    fn legacy_addresses(&self) -> Option<Vec<DnsServer>> {
+        match self {
+            Self::Legacy(dns) => Some(dns.clone()),
+            Self::Extended(dns) => dns
+                .iter()
+                .map(|(family, address, port, name)| {
+                    (*port == 0 && name.is_empty()).then(|| (*family, address.clone()))
+                })
+                .collect(),
+            Self::Unverified(dns) => dns.is_empty().then(Vec::new),
+        }
+    }
+
+    fn for_service(self, current: &Self) -> Result<Self> {
+        match (&self, current) {
+            (Self::Extended(_), Self::Extended(_)) | (Self::Legacy(_), Self::Legacy(_)) => {
+                return Ok(self);
+            }
+            (_, Self::Legacy(_)) => self.legacy_addresses().map(Self::Legacy),
+            (_, Self::Extended(_)) => self.legacy_addresses().map(Self::extend),
+            (_, Self::Unverified(_)) => None,
+        }
+        .ok_or_else(|| {
+            Error::unsupported(
+                BackendKind::SystemdResolved,
+                "cannot establish a lossless DNS server list for this systemd-resolved service",
+            )
+        })
+    }
+
+    fn extend(dns: Vec<DnsServer>) -> Self {
+        Self::Extended(
+            dns.into_iter()
+                .map(|(family, address)| (family, address, 0, String::new()))
+                .collect(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ResolvedSnapshot {
-    pub(crate) dns: Vec<(i32, Vec<u8>)>,
-    pub(crate) domains: Vec<(String, bool)>,
-    pub(crate) default_route: bool,
+    dns: ResolvedDns,
+    domains: Vec<(String, bool)>,
+    default_route: bool,
 }
 
 impl ResolvedSnapshot {
     pub(crate) fn validate(&self) -> Result<()> {
-        if self
-            .dns
-            .iter()
-            .any(|(family, address)| !matches!((*family, address.len()), (2, 4) | (10, 16)))
+        let valid_address = |family, length| matches!((family, length), (2, 4) | (10, 16));
+        let valid_dns = match &self.dns {
+            ResolvedDns::Legacy(dns) | ResolvedDns::Unverified(dns) => dns
+                .iter()
+                .all(|(family, address)| valid_address(*family, address.len())),
+            ResolvedDns::Extended(dns) => dns.iter().all(|(family, address, _, name)| {
+                valid_address(*family, address.len()) && !name.contains('\0')
+            }),
+        };
+        if !valid_dns
             || self
                 .domains
                 .iter()
@@ -77,27 +137,30 @@ impl ResolvedSnapshot {
         Ok(())
     }
 
-    fn from_plan(plan: &NormalizedConfig) -> Self {
-        Self {
-            dns: resolved_dns_from_plan(plan),
-            domains: resolved_domains_from_plan(plan),
-            // Used for verification when `default_route` is explicit.
-            // The apply path never manufactures `false` from `None`; see
-            // `merged_from_plan`.
-            default_route: plan.default_route.unwrap_or(false),
-        }
-    }
-
-    /// Merges a plan onto the currently captured state.
-    ///
-    /// Invariant: `None` means preserve / leave unspecified, never implicitly
-    /// `false`. Only `Some(_)` may change the link default-route flag.
     fn merged_from_plan(current: &Self, plan: &NormalizedConfig) -> Self {
+        let addresses = resolved_dns_from_plan(plan);
+        let dns = if matches!(current.dns, ResolvedDns::Extended(_)) {
+            ResolvedDns::extend(addresses)
+        } else {
+            ResolvedDns::Legacy(addresses)
+        };
         Self {
-            dns: resolved_dns_from_plan(plan),
+            dns,
             domains: resolved_domains_from_plan(plan),
             default_route: plan.default_route.unwrap_or(current.default_route),
         }
+    }
+
+    fn equivalent(&self, other: &Self) -> bool {
+        self.domains == other.domains
+            && self.default_route == other.default_route
+            && (self.dns == other.dns
+                || self.dns.legacy_addresses().is_some_and(|dns| {
+                    other
+                        .dns
+                        .legacy_addresses()
+                        .is_some_and(|other| dns == other)
+                }))
     }
 }
 
@@ -357,12 +420,38 @@ impl SystemdResolved {
             .map_err(|error| dbus_resource_error(resource, error.into()))?;
         let missing = || dbus_resource_error(resource, zbus::Error::MissingField);
         let map_error = |error| dbus_resource_error(resource, error);
-        Ok(ResolvedSnapshot {
-            dns: fields
-                .remove("DNS")
-                .ok_or_else(missing)?
-                .try_into()
-                .map_err(map_error)?,
+        let dns = if let Some(dns) = fields.remove("DNSEx") {
+            ResolvedDns::Extended(dns.try_into().map_err(map_error)?)
+        } else {
+            let manager_properties = PropertiesProxy::builder(manager.inner().connection())
+                .destination(manager.inner().destination())
+                .path(RESOLVED_PATH)
+                .build()
+                .await
+                .map_err(dbus_error)?;
+            match manager_properties
+                .get(manager.inner().interface().clone(), "DNSEx")
+                .await
+            {
+                Err(zbus::fdo::Error::UnknownProperty(_)) => {}
+                Err(error) => return Err(dbus_resource_error(resource, error.into())),
+                Ok(_) => {
+                    return Err(Error::unsupported(
+                        BackendKind::SystemdResolved,
+                        "the service supports DNSEx but omitted it from the link properties",
+                    ));
+                }
+            }
+            ResolvedDns::Legacy(
+                fields
+                    .remove("DNS")
+                    .ok_or_else(missing)?
+                    .try_into()
+                    .map_err(map_error)?,
+            )
+        };
+        let snapshot = ResolvedSnapshot {
+            dns,
             domains: fields
                 .remove("Domains")
                 .ok_or_else(missing)?
@@ -373,7 +462,9 @@ impl SystemdResolved {
                 .ok_or_else(missing)?
                 .try_into()
                 .map_err(map_error)?,
-        })
+        };
+        snapshot.validate()?;
+        Ok(snapshot)
     }
 
     async fn apply_snapshot(
@@ -381,20 +472,32 @@ impl SystemdResolved {
         resource: &ResourceId,
         ifindex: i32,
         snapshot: &ResolvedSnapshot,
-    ) -> Result<()> {
-        let map_error = |error| dbus_resource_error(resource, error);
-        manager
-            .set_link_dns(ifindex, &snapshot.dns)
-            .await
-            .map_err(map_error)?;
-        manager
-            .set_link_domains(ifindex, &snapshot.domains)
-            .await
-            .map_err(map_error)?;
-        manager
-            .set_link_default_route(ifindex, snapshot.default_route)
-            .await
-            .map_err(map_error)
+    ) -> MutationAttempt {
+        let dns_result = match &snapshot.dns {
+            ResolvedDns::Extended(dns) => manager.set_link_dns_ex(ifindex, dns).await,
+            ResolvedDns::Legacy(dns) => manager.set_link_dns(ifindex, dns).await,
+            ResolvedDns::Unverified(_) => unreachable!("prepared before mutation"),
+        };
+        if let Err(error) = dns_result {
+            return if matches!(&error, zbus::Error::FDO(error) if matches!(**error, zbus::fdo::Error::UnknownMethod(_)))
+            {
+                MutationAttempt::Rejected {
+                    error: dbus_resource_error(resource, error),
+                }
+            } else {
+                MutationAttempt::from_apply_result(Err(dbus_resource_error(resource, error)))
+            };
+        }
+        let result = async {
+            manager.set_link_domains(ifindex, &snapshot.domains).await?;
+            manager
+                .set_link_default_route(ifindex, snapshot.default_route)
+                .await
+        }
+        .await;
+        MutationAttempt::from_apply_result(
+            result.map_err(|error| dbus_resource_error(resource, error)),
+        )
     }
 
     fn mutate_bound(
@@ -413,7 +516,7 @@ impl SystemdResolved {
                 .verified_connection(RESOLVED_SERVICE, self.kind())?;
             let manager = block_on(self.mutation_manager(&conn, &owner))?;
             let current = block_on(Self::snapshot_of(&manager, resource, ifindex))?;
-            if current != expected {
+            if !current.equivalent(expected) {
                 return Err(Error::ExternalModification {
                     resource: resource.clone(),
                     detail: "systemd-resolved configuration changed before mutation".into(),
@@ -427,7 +530,8 @@ impl SystemdResolved {
                     message: format!("link incarnation is {status:?}; refusing mutation"),
                 });
             }
-            let target = target(&current)?;
+            let mut target = target(&current)?;
+            target.dns = target.dns.for_service(&current.dns)?;
             Ok((conn, owner, ifindex, target))
         })();
         let (conn, owner, ifindex, target) = match prepared {
@@ -452,9 +556,7 @@ impl SystemdResolved {
             }
             .await;
             match prepared {
-                Ok(manager) => MutationAttempt::from_apply_result(
-                    Self::apply_snapshot(&manager, resource, ifindex, &target).await,
-                ),
+                Ok(manager) => Self::apply_snapshot(&manager, resource, ifindex, &target).await,
                 Err(error) => MutationAttempt::Rejected { error },
             }
         })
@@ -632,10 +734,12 @@ impl Backend for SystemdResolved {
                 .await
                 .map_err(dbus_error)?;
             let manager = Self::manager(&conn, &owner).await?;
-            to_platform_snapshot(
-                resource,
-                Self::snapshot_of(&manager, resource, ifindex).await?,
-            )
+            let snapshot = Self::snapshot_of(&manager, resource, ifindex).await?;
+            Ok(PlatformSnapshot::new(
+                self.kind(),
+                resource.clone(),
+                SnapshotData::SystemdResolved(snapshot),
+            ))
         })
     }
 
@@ -656,12 +760,14 @@ impl Backend for SystemdResolved {
         expected: &PlatformSnapshot,
         target: &PlatformSnapshot,
     ) -> MutationAttempt {
-        self.mutate_bound(identity, expected, |_| from_platform_snapshot(target))
+        self.mutate_bound(identity, expected, |_| {
+            from_platform_snapshot(target).cloned()
+        })
     }
 
     fn equivalent(&self, a: &PlatformSnapshot, b: &PlatformSnapshot) -> bool {
         match (from_platform_snapshot(a), from_platform_snapshot(b)) {
-            (Ok(x), Ok(y)) => x == y,
+            (Ok(x), Ok(y)) => x.equivalent(y),
             _ => false,
         }
     }
@@ -670,17 +776,18 @@ impl Backend for SystemdResolved {
         let Ok(state) = from_platform_snapshot(snapshot) else {
             return false;
         };
-        let expected = ResolvedSnapshot::from_plan(plan);
-        if plan.default_route.is_none() {
-            state.dns == expected.dns && state.domains == expected.domains
-        } else {
-            state == expected
-        }
+        *state == ResolvedSnapshot::merged_from_plan(state, plan)
     }
 
     fn public_state(&self, snapshot: &PlatformSnapshot, scope: &DnsScope) -> Result<DnsConfig> {
-        let state: ResolvedSnapshot = from_platform_snapshot(snapshot)?;
-        let nameservers: Vec<IpAddr> = resolved_dns_to_nameservers(&state.dns);
+        let state = from_platform_snapshot(snapshot)?;
+        let dns = state.dns.legacy_addresses().ok_or_else(|| {
+            Error::unsupported(
+                self.kind(),
+                "DnsConfig cannot represent systemd-resolved DNS server ports or names",
+            )
+        })?;
+        let nameservers = resolved_dns_to_nameservers(&dns);
         let (search, routing) = resolved_domains_to_public(&state.domains);
         Ok(DnsConfig::from_parts(
             scope.clone(),
@@ -714,8 +821,7 @@ impl Backend for SystemdResolved {
             || {
                 linux::interface_names()?
                     .iter()
-                    .filter_map(|name| linux::ifindex_for_name(name).ok())
-                    .map(resolved_resource)
+                    .map(|name| resolved_resource(linux::ifindex_for_name(name)?))
                     .collect()
             },
             async |_, _, message| {
@@ -747,7 +853,7 @@ impl Backend for SystemdResolved {
                     .path()
                     .and_then(|path| {
                         path.as_str()
-                            .strip_prefix("/org/freedesktop/resolve1/link/_")
+                            .strip_prefix("/org/freedesktop/resolve1/link/_3")
                     })
                     .and_then(|suffix| suffix.parse().ok());
                 index
@@ -763,20 +869,9 @@ fn resolved_resource(index: u32) -> Result<ResourceId> {
     ResourceId::new(format!("linux:resolved:ifindex:{index}"))
 }
 
-fn to_platform_snapshot(
-    resource: &ResourceId,
-    snapshot: ResolvedSnapshot,
-) -> Result<PlatformSnapshot> {
-    Ok(PlatformSnapshot::new(
-        BackendKind::SystemdResolved,
-        resource.clone(),
-        SnapshotData::SystemdResolved(snapshot),
-    ))
-}
-
-fn from_platform_snapshot(snapshot: &PlatformSnapshot) -> Result<ResolvedSnapshot> {
+fn from_platform_snapshot(snapshot: &PlatformSnapshot) -> Result<&ResolvedSnapshot> {
     match &snapshot.data {
-        SnapshotData::SystemdResolved(data) => Ok(data.clone()),
+        SnapshotData::SystemdResolved(data) => Ok(data),
         _ => Err(Error::JournalCorrupt(
             "resolved snapshot has the wrong backend data".to_string(),
         )),
@@ -949,10 +1044,42 @@ mod tests {
 
     fn current_with(default_route: bool) -> ResolvedSnapshot {
         ResolvedSnapshot {
-            dns: vec![(2, vec![1, 1, 1, 1])],
+            dns: ResolvedDns::Legacy(vec![(2, vec![1, 1, 1, 1])]),
             domains: vec![("corp.example".to_string(), true)],
             default_route,
         }
+    }
+
+    #[test]
+    fn journal_dns_servers_preserve_transport_and_reject_lossy_restore() {
+        let legacy_json = serde_json::json!({
+            "dns": [[2, [192, 0, 2, 53]]],
+            "domains": [],
+            "default_route": false
+        });
+        let unverified: ResolvedSnapshot = serde_json::from_value(legacy_json).unwrap();
+        unverified.validate().unwrap();
+        let legacy = ResolvedDns::Legacy(vec![(2, vec![192, 0, 2, 53])]);
+        let modern = ResolvedDns::extend(vec![]);
+        assert!(unverified.dns.clone().for_service(&legacy).is_err());
+        assert!(unverified.dns.for_service(&modern).is_err());
+
+        let advanced = ResolvedSnapshot {
+            dns: ResolvedDns::Extended(vec![(
+                2,
+                vec![192, 0, 2, 53],
+                8853,
+                "resolver.example".into(),
+            )]),
+            domains: vec![],
+            default_route: false,
+        };
+        let persisted = serde_json::to_vec(&advanced).unwrap();
+        let round_trip: ResolvedSnapshot = serde_json::from_slice(&persisted).unwrap();
+        round_trip.validate().unwrap();
+        assert_eq!(round_trip, advanced);
+        assert!(round_trip.dns.clone().for_service(&legacy).is_err());
+        assert_eq!(round_trip.dns.for_service(&modern).unwrap(), advanced.dns);
     }
 
     #[test]
@@ -984,7 +1111,7 @@ mod tests {
         for current in [true, false] {
             let merged =
                 ResolvedSnapshot::merged_from_plan(&current_with(current), &plan_with(None));
-            let expected = ResolvedSnapshot::from_plan(&plan_with(None));
+            let expected = current_with(current);
             assert_eq!(merged.dns, expected.dns);
             assert_eq!(merged.domains, expected.domains);
         }

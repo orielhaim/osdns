@@ -27,7 +27,7 @@ use crate::manager::{ConflictPolicy, DnsManager, Inner};
 use crate::ownership::ResourceLockManager;
 use crate::platform::Backend;
 use crate::platform::fake::FakeBackend;
-use crate::watch::{DnsEvent, SuppressionRegistry};
+use crate::watch::DnsEvent;
 
 pub use crate::fault::TxPoint;
 pub use crate::platform::fake::{FakeOp, FakeState};
@@ -345,7 +345,7 @@ pub fn manager_for_testing_with_policy(
         journal,
         conflict_policy,
         hook: Mutex::new(None),
-        suppressions: SuppressionRegistry::default(),
+        suppressions: Arc::default(),
         active: Mutex::new(HashMap::new()),
         lease_tokens: Mutex::new(HashMap::new()),
         reconciler: Arc::new(crate::reconciliation::Reconciler::default()),
@@ -379,7 +379,7 @@ pub fn manager_for_backend(
         journal,
         conflict_policy: ConflictPolicy::Cooperative,
         hook: Mutex::new(None),
-        suppressions: SuppressionRegistry::default(),
+        suppressions: Arc::default(),
         active: Mutex::new(HashMap::new()),
         lease_tokens: Mutex::new(HashMap::new()),
         reconciler: Arc::new(crate::reconciliation::Reconciler::default()),

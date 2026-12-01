@@ -532,17 +532,57 @@ fn repeated_failures_remain_scheduled_and_recover(#[case] operation: osdns::test
             DebugReconcile::Failed
         );
         assert!(fixture.manager.debug_reconcile_pending(IFACE1).unwrap());
+        assert_eq!(
+            fixture.manager.pending_reconciliation(),
+            vec![resource_id(IFACE1)]
+        );
     }
     assert_eq!(
         fixture.manager.debug_reconcile(IFACE1).unwrap(),
         DebugReconcile::Rebased
     );
     assert!(!fixture.manager.debug_reconcile_pending(IFACE1).unwrap());
+    assert!(fixture.manager.pending_reconciliation().is_empty());
     lease.restore().unwrap();
     assert_eq!(
         fixture.fake.current_state(IFACE1).unwrap(),
         Some(state_with("9.9.9.9"))
     );
+}
+
+#[test]
+fn reconciliation_notification_remains_visible() {
+    let fixture = enforce_manager("enforce-watch-notification");
+    let lease = fixture.manager.apply(&iface_config(1, "1.1.1.1")).unwrap();
+    fixture.manager.suspend_enforce_background();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let watch = fixture
+        .manager
+        .watch(std::sync::Arc::new(move |event| {
+            sender.send(event.clone()).unwrap();
+        }))
+        .unwrap();
+    let changed = osdns::DnsEvent::ResourceChanged {
+        resource: resource_id(IFACE1),
+    };
+    fixture
+        .fake
+        .external_change(IFACE1, state_with("9.9.9.9"))
+        .unwrap();
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+        changed
+    );
+    assert_eq!(
+        fixture.manager.debug_reconcile(IFACE1).unwrap(),
+        DebugReconcile::Rebased
+    );
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+        changed
+    );
+    watch.stop();
+    lease.restore().unwrap();
 }
 
 #[test]
@@ -729,6 +769,24 @@ fn overlay_is_transactional_across_crash(#[case] rebase: bool) {
     } else {
         assert_eq!(record["before"]["data"]["state"], "Empty");
     }
+
+    fixture
+        .fake
+        .external_change(IFACE1, state_with("8.8.8.8"))
+        .unwrap();
+    assert_eq!(
+        fixture.manager.debug_reconcile(IFACE1).unwrap(),
+        DebugReconcile::Deferred
+    );
+    assert_eq!(
+        fixture.fake.current_state(IFACE1).unwrap(),
+        Some(state_with("8.8.8.8"))
+    );
+    assert_eq!(journal_record_json(&fixture.dir), record);
+    fixture
+        .fake
+        .external_change(IFACE1, state_with("1.1.1.1"))
+        .unwrap();
 
     // Recovery (as a fresh process would do) sees an unverified `Prepared`
     // record whose state merely matches `desired`: that never proves we

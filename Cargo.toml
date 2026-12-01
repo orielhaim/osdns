@@ -1,6 +1,6 @@
 [package]
 name = "osdns"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Safe, transactional control of operating-system DNS configuration"
@@ -51,8 +51,14 @@ netlink-packet-route = "0.34.0"
 netlink-sys = "0.9"
 futures-lite = { version = "2", default-features = false }
 ordered-stream = "0.2"
-zbus = { version = "6.6.0", default-features = false, features = ["default-rt", "proxy"] }
-zruntime = { version = "0.2", default-features = false, features = ["event", "lock"] }
+zbus = { version = "6.6.0", default-features = false, features = [
+  "default-rt",
+  "proxy",
+] }
+zruntime = { version = "0.2", default-features = false, features = [
+  "event",
+  "lock",
+] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 resolv-conf = { version = "0.7", optional = true }
@@ -65,7 +71,7 @@ windows-strings = "0.101"
 core-foundation = "0.10.1"
 core-foundation-sys = "0.8.7"
 notify = { version = "9.0.0", default-features = false, features = [
-    "macos_fsevent",
+  "macos_fsevent",
 ] }
 system-configuration = "0.8.0"
 
@@ -98,9 +104,9 @@ harness = false
 [package.metadata.docs.rs]
 all-features = true
 targets = [
-    "x86_64-unknown-freebsd",
-    "x86_64-unknown-linux-gnu",
-    "x86_64-unknown-netbsd",
-    "x86_64-pc-windows-msvc",
-    "aarch64-apple-darwin",
+  "x86_64-unknown-freebsd",
+  "x86_64-unknown-linux-gnu",
+  "x86_64-unknown-netbsd",
+  "x86_64-pc-windows-msvc",
+  "aarch64-apple-darwin",
 ]

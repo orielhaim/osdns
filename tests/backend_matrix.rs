@@ -353,6 +353,52 @@ fn matrix_systemd_resolved_lifecycle() {
         );
     }
     if let Some(control) = std::env::var_os("OSDNS_DBUS_TEST_CONTROL") {
+        let set_dns = |server: &str| {
+            assert!(
+                std::process::Command::new("resolvectl")
+                    .args(["dns", target.name.to_str().unwrap(), server])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        let native_dns = || {
+            let output = std::process::Command::new("busctl")
+                .args([
+                    "get-property",
+                    "org.freedesktop.resolve1",
+                    &format!("/org/freedesktop/resolve1/link/_3{}", target.index),
+                    "org.freedesktop.resolve1.Link",
+                    "DNSEx",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        set_dns("192.0.2.53:8853#resolver.example");
+        let advanced = native_dns();
+        assert!(advanced.contains("8853 \"resolver.example\""), "{advanced}");
+        let lease = manager.apply(&config).unwrap();
+        assert_eq!(
+            manager.snapshot(&scope).unwrap().nameservers(),
+            config.nameservers()
+        );
+        assert!(matches!(
+            manager.recover_stale().unwrap().as_slice(),
+            [osdns::RecoveryOutcome::Busy { .. }]
+        ));
+        lease.restore().unwrap();
+        assert_eq!(native_dns(), advanced);
+        assert!(matches!(
+            manager.snapshot(&scope),
+            Err(Error::Unsupported { .. })
+        ));
+        set_dns("");
         control_dbus(&control, "resolved-use-stub");
         assert!(matches!(
             manager.capabilities(),
@@ -520,6 +566,29 @@ fn assert_dbus_watch(
     verify_edit("192.0.2.55");
     assert!(watch.is_active());
     if let Some(control) = std::env::var_os("OSDNS_DBUS_TEST_CONTROL") {
+        while receiver.try_recv().is_ok() {}
+        let started = std::time::Instant::now();
+        control_dbus(&control, "hide-interface-scan");
+        control_dbus(&control, "restart-service");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while watch.is_active() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watch stayed healthy during failed scan"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        while let Ok((delivered, event)) = receiver.recv_timeout(Duration::from_millis(250)) {
+            assert!(
+                delivered < started || event != changed,
+                "a failed scan emitted a resync event"
+            );
+            assert!(std::time::Instant::now() < deadline);
+        }
+        assert!(!watch.is_active());
+        control_dbus(&control, "restore-interface-scan");
+        wait(started);
+        assert!(watch.is_active());
         for (action, server) in [
             ("restart-service", "192.0.2.56"),
             ("restart-bus", "192.0.2.57"),
