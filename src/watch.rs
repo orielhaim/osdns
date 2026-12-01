@@ -368,7 +368,9 @@ impl Proof {
         owns_current: impl FnOnce(&PlatformSnapshot) -> Option<bool>,
     ) -> bool {
         let _guard = self.gate.lock.lock();
-        if self.gate.generation.load(Ordering::Acquire) != self.generation {
+        if self.gate.generation.load(Ordering::Acquire) != self.generation
+            || self.delivered.lock().contains(&watch)
+        {
             return false;
         }
         let mut verified = self.verified.lock();
@@ -418,13 +420,16 @@ pub(crate) fn spawn_coalescer(
                 if worker_flag.load(Ordering::Acquire) {
                     break;
                 }
-                match rx.recv_timeout(prune_at.saturating_duration_since(Instant::now())) {
+                let now = Instant::now();
+                let remaining = prune_at.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    watch.registry.prune(now);
+                    prune_at = now + PROOF_WINDOW;
+                    continue;
+                }
+                match rx.recv_timeout(remaining) {
                     Ok(()) => {}
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        watch.registry.prune(Instant::now());
-                        prune_at = Instant::now() + PROOF_WINDOW;
-                        continue;
-                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
                 let deadline = Instant::now() + window;
@@ -451,10 +456,6 @@ pub(crate) fn spawn_coalescer(
                     }) {
                         callback(&event);
                     }
-                }
-                if Instant::now() >= prune_at {
-                    watch.registry.prune(Instant::now());
-                    prune_at = Instant::now() + PROOF_WINDOW;
                 }
             }
         })
@@ -576,7 +577,7 @@ mod tests {
 
     #[cfg(feature = "test-util")]
     #[test]
-    fn a_verified_notification_cannot_hide_later_equivalent_notifications() {
+    fn a_proof_can_suppress_only_one_notification_per_watcher() {
         use crate::platform::{Backend, fake::FakeBackend};
 
         let registry = Arc::new(SuppressionRegistry::default());
@@ -591,10 +592,12 @@ mod tests {
         });
         let now = Instant::now();
         let proof = registry.admit(&event, first.id, now).unwrap();
+        let queued_duplicate = registry.admit(&event, first.id, now).unwrap();
+        let other_watcher = registry.admit(&event, second.id, now).unwrap();
         assert!(proof.suppresses(first.id, |_| Some(true)));
+        assert!(!queued_duplicate.suppresses(first.id, |_| panic!("consumed proof was consulted")));
         assert!(registry.admit(&event, first.id, now).is_none());
-        let proof = registry.admit(&event, second.id, now).unwrap();
-        assert!(proof.suppresses(second.id, |_| Some(true)));
+        assert!(other_watcher.suppresses(second.id, |_| Some(true)));
         assert!(registry.admit(&event, second.id, now).is_none());
     }
 

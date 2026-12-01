@@ -2206,6 +2206,16 @@ mod watch_tests {
                 );
                 assert!(result.is_err());
             } else {
+                if fail {
+                    assert_eq!(
+                        fake.current_state("fake:interface:1").unwrap(),
+                        Some(FakeState::Empty)
+                    );
+                    // Apply and rollback may arrive in separate batches. Only one can use the proof.
+                    if let Ok(event) = events.recv_timeout(Duration::from_millis(150)) {
+                        assert_eq!(event.resource().as_str(), "fake:interface:1");
+                    }
+                }
                 assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
                 assert_eq!(result.is_err(), fail);
                 drop(result);
