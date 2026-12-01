@@ -2,9 +2,13 @@
 //! (`GetInterfaceDnsSettings`/`SetInterfaceDnsSettings`, Windows 10 19041+),
 //! adapter enumeration, and interface selection.
 
+use std::ffi::CStr;
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
+use std::ptr::{NonNull, null_mut};
 
 use uuid::Uuid;
+use windows_strings::PCWSTR;
 
 use crate::capability::BackendKind;
 use crate::config::InterfaceSelector;
@@ -15,39 +19,41 @@ use crate::platform::windows::ffi::{
     DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER,
     DNS_SETTING_SEARCHLIST, ERROR_BUFFER_OVERFLOW, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
     GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, GUID, IP_ADAPTER_ADDRESSES_LH, IfOperStatusUp,
-    PCHAR, PWSTR, open_hklm, wide_to_string,
+    open_hklm,
 };
 
 pub(crate) struct AdapterInfo {
-    #[allow(dead_code)]
-    pub(crate) guid: GUID,
-    pub(crate) guid_string: String,
+    pub(crate) id: Uuid,
+    luid: u64,
     pub(crate) friendly_name: String,
     pub(crate) index: u32,
     pub(crate) is_up: bool,
 }
 
-pub(crate) fn guid_to_string(guid: &GUID) -> String {
-    Uuid::from_fields(guid.data1, guid.data2, guid.data3, &guid.data4).to_string()
+pub(super) fn guid_uuid(guid: &GUID) -> Uuid {
+    Uuid::from_fields(guid.data1, guid.data2, guid.data3, &guid.data4)
 }
 
-pub(crate) fn parse_guid(text: &str) -> Result<GUID> {
+pub(crate) fn parse_uuid(text: &str) -> Result<Uuid> {
     let text = text
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
         .unwrap_or(text);
     let uuid = Uuid::parse_str(text)
         .map_err(|_| Error::invalid_config(format_args!("invalid interface GUID {text:?}")))?;
-    if text.len() != 36 || uuid.hyphenated().to_string() != text.to_ascii_lowercase() {
+    if !uuid
+        .hyphenated()
+        .encode_lower(&mut Uuid::encode_buffer())
+        .eq_ignore_ascii_case(text)
+    {
         return Err(Error::invalid_config(format_args!(
             "invalid interface GUID {text:?}"
         )));
     }
-    Ok(guid_from_u128(uuid.as_u128()))
+    Ok(uuid)
 }
 
-pub(crate) fn guid_from_u128(value: u128) -> GUID {
-    let uuid = Uuid::from_u128(value);
+fn uuid_guid(uuid: Uuid) -> GUID {
     let (data1, data2, data3, data4) = uuid.as_fields();
     GUID {
         data1,
@@ -59,12 +65,13 @@ pub(crate) fn guid_from_u128(value: u128) -> GUID {
 
 pub(crate) fn list_adapters() -> Result<Vec<AdapterInfo>> {
     let mut size: u32 = 16 * 1024;
+    let mut buffer = Vec::new();
     loop {
-        let mut buffer = vec![
-            std::mem::MaybeUninit::<IP_ADAPTER_ADDRESSES_LH>::uninit();
-            (size as usize)
-                .div_ceil(std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>())
-        ];
+        buffer.resize_with(
+            (size as usize).div_ceil(size_of::<IP_ADAPTER_ADDRESSES_LH>()),
+            MaybeUninit::<IP_ADAPTER_ADDRESSES_LH>::uninit,
+        );
+        // SAFETY: the aligned buffer has at least `size` writable bytes.
         let result = unsafe {
             ffi::GetAdaptersAddresses(
                 AF_UNSPEC as u32,
@@ -72,12 +79,13 @@ pub(crate) fn list_adapters() -> Result<Vec<AdapterInfo>> {
                     | GAA_FLAG_SKIP_ANYCAST
                     | GAA_FLAG_SKIP_MULTICAST
                     | GAA_FLAG_SKIP_DNS_SERVER) as u32,
-                std::ptr::null(),
+                null_mut(),
                 buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
                 &mut size,
             )
         };
         match result {
+            // SAFETY: success initializes a linked list rooted in this buffer.
             0 => return unsafe { adapters_from_buffer(&buffer) },
             code if code == ERROR_BUFFER_OVERFLOW as u32 => {
                 if size > 64 * 1024 * 1024 {
@@ -103,39 +111,40 @@ unsafe fn adapters_from_buffer(
     while !current.is_null() {
         // SAFETY: GetAdaptersAddresses filled a valid linked list within `buffer`.
         let adapter = unsafe { &*current };
-        // SAFETY: AdapterName is a NUL-terminated ANSI string owned by the buffer.
-        let guid_string = unsafe { pcstr_to_string(adapter.AdapterName) };
-        // SAFETY: FriendlyName is a NUL-terminated UTF-16 string owned by the buffer.
-        let friendly_name = unsafe { wide_to_string(adapter.FriendlyName) };
-        // SAFETY: IfIndex is the documented member of the Alignment/Anonymous union.
-        let if_index = unsafe { adapter.Anonymous.Anonymous.IfIndex };
-        let guid = parse_guid(&guid_string)?;
+        // SAFETY: adapter strings and documented union members are valid while the buffer lives.
+        let (id, friendly_name, index, luid) = unsafe {
+            let name = if adapter.AdapterName.is_null() {
+                ""
+            } else {
+                CStr::from_ptr(adapter.AdapterName.cast())
+                    .to_str()
+                    .unwrap_or_default()
+            };
+            (
+                parse_uuid(name)?,
+                read_wide(adapter.FriendlyName).unwrap_or_default(),
+                adapter.Anonymous.Anonymous.IfIndex,
+                adapter.Luid.Value,
+            )
+        };
         adapters.push(AdapterInfo {
-            guid_string: guid_to_string(&guid),
+            id,
+            luid,
             friendly_name,
-            index: if_index,
+            index,
             is_up: adapter.OperStatus == IfOperStatusUp,
-            guid,
         });
         current = adapter.Next;
     }
     Ok(adapters)
 }
 
-unsafe fn pcstr_to_string(pointer: PCHAR) -> String {
-    if pointer.is_null() {
-        return String::new();
-    }
-    let mut len = 0usize;
-    // SAFETY: caller guarantees a valid NUL-terminated ANSI string.
-    unsafe {
-        while *pointer.add(len) != 0 {
-            len += 1;
-        }
-        std::str::from_utf8(std::slice::from_raw_parts(pointer.cast::<u8>(), len))
-            .unwrap_or_default()
-            .to_string()
-    }
+unsafe fn read_wide(pointer: *const u16) -> Option<String> {
+    // SAFETY: a non-null pointer must reference a readable NUL-terminated string.
+    (!pointer.is_null()).then(|| {
+        let wide = PCWSTR::from_raw(pointer);
+        String::from_utf16_lossy(unsafe { wide.as_wide() })
+    })
 }
 
 fn to_wide(value: &str) -> Vec<u16> {
@@ -148,45 +157,41 @@ pub(crate) struct RawDnsSettings {
     pub(crate) searchlist: Option<String>,
 }
 
-pub(crate) fn get_dns_settings(guid: &GUID) -> Result<RawDnsSettings> {
+pub(crate) fn get_dns_settings(id: Uuid) -> Result<RawDnsSettings> {
     let mut settings = DNS_INTERFACE_SETTINGS {
         Version: DNS_INTERFACE_SETTINGS_VERSION1 as u32,
-        Flags: 0,
-        Domain: std::ptr::null_mut(),
-        NameServer: std::ptr::null_mut(),
-        SearchList: std::ptr::null_mut(),
-        RegistrationEnabled: 0,
-        RegisterAdapterName: 0,
-        EnableLLMNR: 0,
-        QueryAdapterName: 0,
-        ProfileNameServer: std::ptr::null_mut(),
+        ..Default::default()
     };
-    // SAFETY: settings is a valid VERSION1 structure with Flags == 0 as required.
-    let status = unsafe { ffi::GetInterfaceDnsSettings(*guid, &mut settings) };
-    check_status(status, "GetInterfaceDnsSettings")?;
-    // SAFETY: returned PWSTRs are owned by settings until FreeInterfaceDnsSettings.
-    let raw = unsafe { read_returned_settings(&settings) };
-    unsafe { ffi::FreeInterfaceDnsSettings(&mut settings) };
-    Ok(raw)
+    // SAFETY: settings is writable and initialized for VERSION1 with Flags == 0.
+    check_status(
+        unsafe { ffi::GetInterfaceDnsSettings(uuid_guid(id), &mut settings) },
+        "GetInterfaceDnsSettings",
+    )?;
+    // SAFETY: returned strings belong to settings and remain valid until freed.
+    unsafe {
+        let raw = read_returned_settings(&settings);
+        ffi::FreeInterfaceDnsSettings(&mut settings);
+        Ok(raw)
+    }
 }
 
 unsafe fn read_returned_settings(settings: &DNS_INTERFACE_SETTINGS) -> RawDnsSettings {
-    RawDnsSettings {
-        // SAFETY: API-owned NUL-terminated strings valid until free.
-        nameserver: (!settings.NameServer.is_null())
-            .then(|| unsafe { wide_to_string(settings.NameServer) }),
-        searchlist: (!settings.SearchList.is_null())
-            .then(|| unsafe { wide_to_string(settings.SearchList) }),
+    // SAFETY: the caller supplies settings with valid or null string pointers.
+    unsafe {
+        RawDnsSettings {
+            nameserver: read_wide(settings.NameServer),
+            searchlist: read_wide(settings.SearchList),
+        }
     }
 }
 
 /// `GetInterfaceDnsSettings` requires `Flags = 0` and returns the IPv4 stack.
 /// There is no documented Get selector for IPv6, so configured IPv6 overrides
 /// are read from the Tcpip6 interface registry key.
-pub(crate) fn get_ipv6_dns_settings(guid: &GUID) -> Result<RawDnsSettings> {
+pub(crate) fn get_ipv6_dns_settings(id: Uuid) -> Result<RawDnsSettings> {
     let path = format!(
         r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\{{{}}}",
-        guid_to_string(guid)
+        id
     );
     let key = match open_hklm(&path, false) {
         Ok(key) => key,
@@ -209,7 +214,7 @@ pub(crate) fn get_ipv6_dns_settings(guid: &GUID) -> Result<RawDnsSettings> {
 }
 
 pub(crate) fn set_dns_settings(
-    guid: &GUID,
+    id: Uuid,
     ipv6_stack: bool,
     nameserver: Option<&str>,
     searchlist: Option<&str>,
@@ -218,34 +223,23 @@ pub(crate) fn set_dns_settings(
     if ipv6_stack {
         flags |= DNS_SETTING_IPV6 as u64;
     }
-    let nameserver_wide = nameserver.map(to_wide);
-    let searchlist_wide = searchlist.map(to_wide);
+    let mut nameserver_wide = nameserver.map(to_wide);
+    let mut searchlist_wide = searchlist.map(to_wide);
     if nameserver_wide.is_some() {
         flags |= DNS_SETTING_NAMESERVER as u64;
     }
     if searchlist_wide.is_some() {
         flags |= DNS_SETTING_SEARCHLIST as u64;
     }
-    // SAFETY: wide buffers outlive the call; the API treats them as read-only.
     let settings = DNS_INTERFACE_SETTINGS {
         Version: DNS_INTERFACE_SETTINGS_VERSION1 as u32,
         Flags: flags,
-        Domain: std::ptr::null_mut(),
-        NameServer: nameserver_wide
-            .as_ref()
-            .map(|v| v.as_ptr() as PWSTR)
-            .unwrap_or(std::ptr::null_mut()),
-        SearchList: searchlist_wide
-            .as_ref()
-            .map(|v| v.as_ptr() as PWSTR)
-            .unwrap_or(std::ptr::null_mut()),
-        RegistrationEnabled: 0,
-        RegisterAdapterName: 0,
-        EnableLLMNR: 0,
-        QueryAdapterName: 0,
-        ProfileNameServer: std::ptr::null_mut(),
+        NameServer: nameserver_wide.as_mut().map_or(null_mut(), Vec::as_mut_ptr),
+        SearchList: searchlist_wide.as_mut().map_or(null_mut(), Vec::as_mut_ptr),
+        ..Default::default()
     };
-    let status = unsafe { ffi::SetInterfaceDnsSettings(*guid, &settings) };
+    // SAFETY: the settings and their input buffers live through the call.
+    let status = unsafe { ffi::SetInterfaceDnsSettings(uuid_guid(id), &settings) };
     check_status(status, "SetInterfaceDnsSettings")
 }
 
@@ -257,46 +251,54 @@ pub(crate) fn parse_address_list(text: &str) -> Vec<IpAddr> {
         .collect()
 }
 
-fn select_default(routes: &[(u16, u64, String)]) -> Result<&str> {
-    let mut selected = std::collections::BTreeSet::new();
-    for family in [AF_INET as u16, AF_INET6 as u16] {
-        let minimum = routes.iter().filter(|r| r.0 == family).map(|r| r.1).min();
-        if let Some(minimum) = minimum {
-            selected.extend(
-                routes
-                    .iter()
-                    .filter(|r| r.0 == family && r.1 == minimum)
-                    .map(|r| r.2.as_str()),
-            );
+fn select_default<T: Copy + Eq>(routes: &[(ADDRESS_FAMILY, u64, T)]) -> Result<T> {
+    let mut selected = None;
+    for family in [AF_INET as ADDRESS_FAMILY, AF_INET6 as ADDRESS_FAMILY] {
+        let routes = || routes.iter().filter(|route| route.0 == family);
+        if let Some((_, minimum, _)) = routes().min_by_key(|route| route.1) {
+            for &(_, _, interface) in routes().filter(|route| route.1 == *minimum) {
+                if selected.is_some_and(|previous| previous != interface) {
+                    return Err(Error::invalid_config(
+                        "default routes select multiple interfaces; select an interface explicitly",
+                    ));
+                }
+                selected = Some(interface);
+            }
         }
     }
-    match selected.len() {
-        0 => Err(Error::invalid_config("no default route is available")),
-        1 => Ok(selected.into_iter().next().unwrap()),
-        _ => Err(Error::invalid_config(
-            "default routes select multiple interfaces; select an interface explicitly",
-        )),
-    }
+    selected.ok_or_else(|| Error::invalid_config("no default route is available"))
 }
 
 pub(crate) fn default_route_adapter() -> Result<AdapterInfo> {
-    struct RouteTable(*mut ffi::MIB_IPFORWARD_TABLE2);
+    struct RouteTable(NonNull<ffi::MIB_IPFORWARD_TABLE2>);
     impl Drop for RouteTable {
         fn drop(&mut self) {
-            unsafe { ffi::FreeMibTable(self.0.cast()) };
+            unsafe { ffi::FreeMibTable(self.0.as_ptr().cast()) };
         }
     }
     let mut table = std::ptr::null_mut();
     let status = unsafe { ffi::GetIpForwardTable2(AF_UNSPEC as ADDRESS_FAMILY, &mut table) };
-    check_status(status as i32, "GetIpForwardTable2")?;
-    let table = RouteTable(table);
+    check_status(status, "GetIpForwardTable2")?;
+    let table = RouteTable(NonNull::new(table).ok_or_else(|| {
+        Error::platform(
+            BackendKind::WindowsIpHelper,
+            "GetIpForwardTable2 returned a null table",
+        )
+    })?);
+    let raw = table.0.as_ptr();
     // SAFETY: IP Helper owns this variable-length table until FreeMibTable.
     let rows = unsafe {
-        std::slice::from_raw_parts((*table.0).Table.as_ptr(), (*table.0).NumEntries as usize)
+        std::slice::from_raw_parts(
+            &raw const (*raw).Table as *const ffi::MIB_IPFORWARD_ROW2,
+            (*raw).NumEntries as usize,
+        )
     };
     let mut candidates = Vec::new();
     for route in rows {
-        if route.DestinationPrefix.PrefixLength != 0 || route.Loopback || route.ValidLifetime == 0 {
+        if route.DestinationPrefix.PrefixLength != 0
+            || route.Loopback != 0
+            || route.ValidLifetime == 0
+        {
             continue;
         }
         let family = unsafe { route.DestinationPrefix.Prefix.si_family };
@@ -306,23 +308,21 @@ pub(crate) fn default_route_adapter() -> Result<AdapterInfo> {
             ..Default::default()
         };
         let status = unsafe { ffi::GetIpInterfaceEntry(&mut interface) };
-        check_status(status as i32, "GetIpInterfaceEntry (default route)")?;
-        if !interface.Connected || interface.DisableDefaultRoutes {
+        check_status(status, "GetIpInterfaceEntry (default route)")?;
+        if interface.Connected == 0 || interface.DisableDefaultRoutes != 0 {
             continue;
         }
-        let mut guid = GUID::default();
-        let status = unsafe { ffi::ConvertInterfaceLuidToGuid(&route.InterfaceLuid, &mut guid) };
-        check_status(status as i32, "ConvertInterfaceLuidToGuid (default route)")?;
         candidates.push((
             family,
             u64::from(route.Metric) + u64::from(interface.Metric),
-            guid_to_string(&guid),
+            // SAFETY: Value is the integer representation of every NET_LUID.
+            unsafe { route.InterfaceLuid.Value },
         ));
     }
     let selected = select_default(&candidates)?;
     list_adapters()?
         .into_iter()
-        .find(|a| a.guid_string == selected)
+        .find(|a| a.luid == selected)
         .ok_or_else(|| Error::invalid_config("default-route interface disappeared"))
 }
 
@@ -336,12 +336,15 @@ pub(crate) fn adapter_for_selector(selector: &InterfaceSelector) -> Result<Adapt
                 Error::invalid_config(format_args!("interface with index {index} does not exist"))
             }),
         InterfaceSelector::Name(name) => {
-            let wanted = name.to_string_lossy().to_string();
+            let wanted = name.to_string_lossy();
             list_adapters()?
                 .into_iter()
                 .find(|a| {
                     a.friendly_name.eq_ignore_ascii_case(&wanted)
-                        || a.guid_string.eq_ignore_ascii_case(&wanted)
+                        || a.id
+                            .hyphenated()
+                            .encode_lower(&mut Uuid::encode_buffer())
+                            .eq_ignore_ascii_case(&wanted)
                 })
                 .ok_or_else(|| {
                     Error::invalid_config(format_args!("interface named {wanted:?} does not exist"))
@@ -356,19 +359,13 @@ mod tests {
 
     #[test]
     fn returned_settings_do_not_use_the_write_mask() {
-        let servers = to_wide("192.0.2.53,2001:db8::53");
-        let search = to_wide("osdns.test");
+        let mut servers = to_wide("192.0.2.53,2001:db8::53");
+        let mut search = to_wide("osdns.test");
         let settings = DNS_INTERFACE_SETTINGS {
             Version: DNS_INTERFACE_SETTINGS_VERSION1 as u32,
-            Flags: 0,
-            NameServer: servers.as_ptr() as PWSTR,
-            SearchList: search.as_ptr() as PWSTR,
-            Domain: std::ptr::null_mut(),
-            RegistrationEnabled: 0,
-            RegisterAdapterName: 0,
-            EnableLLMNR: 0,
-            QueryAdapterName: 0,
-            ProfileNameServer: std::ptr::null_mut(),
+            NameServer: servers.as_mut_ptr(),
+            SearchList: search.as_mut_ptr(),
+            ..Default::default()
         };
         // SAFETY: the owned wide buffers outlive the read.
         let raw = unsafe { read_returned_settings(&settings) };
@@ -378,15 +375,7 @@ mod tests {
             unsafe {
                 read_returned_settings(&DNS_INTERFACE_SETTINGS {
                     Version: DNS_INTERFACE_SETTINGS_VERSION1 as u32,
-                    Flags: 0,
-                    Domain: std::ptr::null_mut(),
-                    NameServer: std::ptr::null_mut(),
-                    SearchList: std::ptr::null_mut(),
-                    RegistrationEnabled: 0,
-                    RegisterAdapterName: 0,
-                    EnableLLMNR: 0,
-                    QueryAdapterName: 0,
-                    ProfileNameServer: std::ptr::null_mut(),
+                    ..Default::default()
                 })
             },
             RawDnsSettings::default()
@@ -395,21 +384,17 @@ mod tests {
 
     #[test]
     fn guid_string_roundtrip() {
-        let guid = guid_from_u128(0x1234_5678_9abc_def0_1122_3344_5566_7788);
-        let text = guid_to_string(&guid);
-        assert_eq!(text, "12345678-9abc-def0-1122-334455667788");
-        let parsed = parse_guid(&text).unwrap();
-        assert_eq!(guid.data1, parsed.data1);
-        assert_eq!(guid.data2, parsed.data2);
-        assert_eq!(guid.data3, parsed.data3);
-        assert_eq!(guid.data4, parsed.data4);
-        let braced = parse_guid("{12345678-9ABC-DEF0-1122-334455667788}").unwrap();
-        assert_eq!(guid.data1, braced.data1);
+        let uuid = Uuid::from_u128(0x1234_5678_9abc_def0_1122_3344_5566_7788);
+        assert_eq!(guid_uuid(&uuid_guid(uuid)), uuid);
+        assert_eq!(
+            parse_uuid("{12345678-9ABC-DEF0-1122-334455667788}").unwrap(),
+            uuid
+        );
     }
 
     #[test]
     fn parse_guid_rejects_garbage() {
-        assert!(parse_guid("not-a-guid").is_err());
+        assert!(parse_uuid("not-a-guid").is_err());
     }
 
     #[test]
@@ -432,7 +417,6 @@ mod tests {
         let adapters = list_adapters().unwrap();
         assert!(!adapters.is_empty());
         for adapter in &adapters {
-            assert!(!adapter.guid_string.is_empty());
             assert!(adapter.index > 0);
         }
     }
@@ -440,9 +424,9 @@ mod tests {
     #[test]
     fn reading_settings_is_read_only() {
         let adapters = list_adapters().unwrap();
-        let target = adapters.first().unwrap();
-        let _ = get_dns_settings(&target.guid).unwrap();
-        let _ = get_ipv6_dns_settings(&target.guid).unwrap();
+        let id = adapters.first().unwrap().id;
+        let _ = get_dns_settings(id).unwrap();
+        let _ = get_ipv6_dns_settings(id).unwrap();
     }
 
     #[test]
@@ -465,10 +449,6 @@ mod tests {
         #[case] routes: Vec<(u16, u64, &str)>,
         #[case] expected: Option<&str>,
     ) {
-        let routes: Vec<_> = routes
-            .into_iter()
-            .map(|(family, metric, guid)| (family, metric, guid.to_string()))
-            .collect();
         assert_eq!(select_default(&routes).ok(), expected);
     }
 

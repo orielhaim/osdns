@@ -447,11 +447,7 @@ impl JournalStore {
             ));
         }
         self.directory()?
-            .write_atomic_with_durability(
-                record_file_name(&record.lease_id, &record.resource),
-                &bytes,
-                private_fs::Durability::Full,
-            )
+            .write_atomic_durable(record_file_name(&record.lease_id, &record.resource), &bytes)
             .map_err(publication_error)?;
         #[cfg(feature = "test-util")]
         if self.fail_after_io.load(std::sync::atomic::Ordering::SeqCst) {
@@ -515,13 +511,11 @@ impl JournalStore {
         let mut out = Vec::new();
         let directory = self.directory()?;
         for name in directory.entries().map_err(private_error)? {
-            let path = self.dir.join(&name);
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            if Path::new(&name).extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let file = directory
-                .open_file(Path::new(&name))
-                .map_err(private_error)?;
+            let path = self.dir.join(&name);
+            let file = directory.open_file(&name).map_err(private_error)?;
             let mut bytes = Vec::new();
             file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
             if bytes.len() as u64 > MAX_RECORD_BYTES {

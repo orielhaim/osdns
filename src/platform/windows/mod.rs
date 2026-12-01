@@ -28,6 +28,7 @@
 //! distributions; configure WSL separately if needed.
 
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -37,9 +38,8 @@ use crate::error::{Error, Result};
 use crate::interface::InterfaceInfo;
 use crate::normalize::{DnsSuffix, NormalizedConfig};
 use crate::ownership::ResourceId;
-use crate::platform::windows::ffi::GUID;
 use crate::platform::windows::interface::{
-    adapter_for_selector, get_dns_settings, get_ipv6_dns_settings, guid_to_string, list_adapters,
+    adapter_for_selector, get_dns_settings, get_ipv6_dns_settings, list_adapters,
     parse_address_list, set_dns_settings,
 };
 use crate::platform::{Backend, PlatformSnapshot, ResourceIdentity, ResourceStatus, SnapshotData};
@@ -60,7 +60,7 @@ pub(crate) struct WindowsBackend {
 
 #[derive(Clone)]
 enum ResourceKind {
-    Interface(GUID),
+    Interface(uuid::Uuid),
     Nrpt { key: String },
 }
 
@@ -106,11 +106,15 @@ impl WindowsBackend {
 
     fn parse_resource(resource: &ResourceId) -> Result<ResourceKind> {
         if let Some(text) = resource.as_str().strip_prefix("windows:interface:") {
-            return Ok(ResourceKind::Interface(interface::parse_guid(text)?));
+            return Ok(ResourceKind::Interface(interface::parse_uuid(text)?));
         }
         if let Some(key) = resource.as_str().strip_prefix("windows:nrpt:") {
-            let guid = interface::parse_guid(key)?;
-            if interface::guid_to_string(&guid) != key {
+            let uuid = interface::parse_uuid(key)?;
+            if uuid
+                .hyphenated()
+                .encode_lower(&mut uuid::Uuid::encode_buffer())
+                != key
+            {
                 return Err(Error::JournalCorrupt(
                     "noncanonical NRPT resource key".to_string(),
                 ));
@@ -128,9 +132,9 @@ impl WindowsBackend {
         ResourceId::new(format!("windows:nrpt:{}", rule.key)).expect("valid NRPT resource")
     }
 
-    fn read_interface_state(&self, guid: &GUID) -> Result<InterfaceState> {
-        let raw = get_dns_settings(guid)?;
-        let raw6 = get_ipv6_dns_settings(guid)?;
+    fn read_interface_state(&self, id: uuid::Uuid) -> Result<InterfaceState> {
+        let raw = get_dns_settings(id)?;
+        let raw6 = get_ipv6_dns_settings(id)?;
         let nameservers = raw.nameserver.map(|s| parse_address_list(&s));
         let searchlist = raw.searchlist.map(|s| parse_suffix_list(&s));
         Ok(InterfaceState {
@@ -146,11 +150,8 @@ impl WindowsBackend {
     /// Applies both stacks in sequence. When the second call fails the
     /// first stack may already be mutated. Without backend-issued ownership
     /// proof the engine retains the journal rather than guessing rollback ownership.
-    fn interface_present(guid: &GUID) -> Result<bool> {
-        let want = guid_to_string(guid);
-        Ok(list_adapters()?
-            .iter()
-            .any(|adapter| adapter.guid_string == want))
+    fn interface_present(id: uuid::Uuid) -> Result<bool> {
+        Ok(list_adapters()?.iter().any(|adapter| adapter.id == id))
     }
 
     fn gone_interface(resource: &ResourceId) -> Error {
@@ -161,36 +162,26 @@ impl WindowsBackend {
         }
     }
 
-    fn apply_interface(&self, guid: &GUID, state: &InterfaceState) -> Result<()> {
+    fn apply_interface(&self, id: uuid::Uuid, state: &InterfaceState) -> Result<()> {
         for (ipv6_stack, nameservers, search) in [
             (false, &state.ipv4_nameservers, &state.ipv4_search),
             (true, &state.ipv6_nameservers, &state.ipv6_search),
         ] {
-            let nameserver = nameservers.as_ref().map(|list| join_addresses(list));
+            let nameserver = nameservers.as_ref().map(|list| join_addresses(list, ','));
             let searchlist = search.as_ref().map(|list| join_suffixes(list));
-            set_dns_settings(
-                guid,
-                ipv6_stack,
-                nameserver.as_deref(),
-                searchlist.as_deref(),
-            )?;
+            set_dns_settings(id, ipv6_stack, nameserver.as_deref(), searchlist.as_deref())?;
         }
         Ok(())
     }
 
-    fn restore_interface(&self, guid: &GUID, before: &InterfaceState) -> Result<()> {
+    fn restore_interface(&self, id: uuid::Uuid, before: &InterfaceState) -> Result<()> {
         for (ipv6_stack, nameservers, search) in [
             (false, &before.ipv4_nameservers, &before.ipv4_search),
             (true, &before.ipv6_nameservers, &before.ipv6_search),
         ] {
-            let nameserver = Some(join_addresses(nameservers.as_deref().unwrap_or(&[])));
+            let nameserver = Some(join_addresses(nameservers.as_deref().unwrap_or(&[]), ','));
             let searchlist = Some(join_suffixes(search.as_deref().unwrap_or(&[])));
-            set_dns_settings(
-                guid,
-                ipv6_stack,
-                nameserver.as_deref(),
-                searchlist.as_deref(),
-            )?;
+            set_dns_settings(id, ipv6_stack, nameserver.as_deref(), searchlist.as_deref())?;
         }
         Ok(())
     }
@@ -207,16 +198,16 @@ impl WindowsBackend {
         ))
     }
 
-    fn parse_snapshot(&self, snapshot: &PlatformSnapshot) -> Result<WindowsSnapshot> {
+    fn parse_snapshot<'a>(&self, snapshot: &'a PlatformSnapshot) -> Result<&'a WindowsSnapshot> {
         Self::validate_snapshot(snapshot, &self.owner)?;
         #[cfg(not(feature = "test-util"))]
         {
             let SnapshotData::WindowsIpHelper(data) = &snapshot.data;
-            Ok(data.clone())
+            Ok(data)
         }
         #[cfg(feature = "test-util")]
         match &snapshot.data {
-            SnapshotData::WindowsIpHelper(data) => Ok(data.clone()),
+            SnapshotData::WindowsIpHelper(data) => Ok(data),
             _ => Err(Error::JournalCorrupt(
                 "Windows snapshot has the wrong backend data".to_string(),
             )),
@@ -252,19 +243,26 @@ impl WindowsBackend {
     }
 }
 
-fn join_addresses(list: &[IpAddr]) -> String {
-    list.iter()
-        .map(|ip| ip.to_string())
-        .collect::<Vec<_>>()
-        .join(",")
+fn join_addresses(list: &[IpAddr], separator: char) -> String {
+    let mut text = String::new();
+    if let Some((first, rest)) = list.split_first() {
+        write!(text, "{first}").unwrap();
+        for ip in rest {
+            write!(text, "{separator}{ip}").unwrap();
+        }
+    }
+    text
 }
 
 fn join_suffixes(list: &[DnsSuffix]) -> String {
-    list.iter()
-        .filter(|suffix| !suffix.is_root())
-        .map(|suffix| suffix.to_string())
-        .collect::<Vec<_>>()
-        .join(",")
+    let mut text = String::new();
+    for suffix in list.iter().filter(|suffix| !suffix.is_root()) {
+        if !text.is_empty() {
+            text.push(',');
+        }
+        text.push_str(suffix.as_str());
+    }
+    text
 }
 
 fn parse_suffix_list(text: &str) -> Vec<DnsSuffix> {
@@ -275,12 +273,17 @@ fn parse_suffix_list(text: &str) -> Vec<DnsSuffix> {
         .collect()
 }
 
-fn normalized(list: &Option<Vec<IpAddr>>) -> Vec<IpAddr> {
-    list.clone().unwrap_or_default()
-}
+impl InterfaceState {
+    fn equivalent(&self, other: &Self) -> bool {
+        fn values<T>(list: &Option<Vec<T>>) -> &[T] {
+            list.as_deref().unwrap_or_default()
+        }
 
-fn normalized_suffixes(list: &Option<Vec<DnsSuffix>>) -> Vec<DnsSuffix> {
-    list.clone().unwrap_or_default()
+        values(&self.ipv4_nameservers) == values(&other.ipv4_nameservers)
+            && values(&self.ipv6_nameservers) == values(&other.ipv6_nameservers)
+            && values(&self.ipv4_search) == values(&other.ipv4_search)
+            && values(&self.ipv6_search) == values(&other.ipv6_search)
+    }
 }
 
 fn expected_interface_state(plan: &NormalizedConfig) -> InterfaceState {
@@ -333,7 +336,7 @@ impl Backend for WindowsBackend {
                 let adapter = adapter_for_selector(selector)?;
                 let mut resources = vec![ResourceId::new(format!(
                     "windows:interface:{}",
-                    adapter.guid_string
+                    adapter.id
                 ))?];
                 for rule in nrpt::rules_from_plan(plan, &self.owner) {
                     resources.push(Self::nrpt_resource(&rule));
@@ -350,7 +353,7 @@ impl Backend for WindowsBackend {
                 index: a.index,
                 name: a.friendly_name.clone().into(),
                 friendly_name: Some(a.friendly_name),
-                guid: Some(a.guid_string),
+                guid: Some(a.id.to_string()),
                 is_up: a.is_up,
             })
             .collect())
@@ -364,7 +367,7 @@ impl Backend for WindowsBackend {
         }
         match Self::parse_resource(&identity.resource)? {
             ResourceKind::Interface(guid) => {
-                if Self::interface_present(&guid)? {
+                if Self::interface_present(guid)? {
                     Ok(ResourceStatus::Same)
                 } else {
                     Ok(ResourceStatus::Gone)
@@ -377,11 +380,11 @@ impl Backend for WindowsBackend {
     fn capture(&self, resource: &ResourceId) -> Result<PlatformSnapshot> {
         match Self::parse_resource(resource)? {
             ResourceKind::Interface(guid) => {
-                if !Self::interface_present(&guid)? {
+                if !Self::interface_present(guid)? {
                     return Err(Self::gone_interface(resource));
                 }
                 let snapshot = WindowsSnapshot::Interface(InterfaceSnapshot {
-                    interface: self.read_interface_state(&guid)?,
+                    interface: self.read_interface_state(guid)?,
                 });
                 self.to_platform(resource, &snapshot)
             }
@@ -396,14 +399,10 @@ impl Backend for WindowsBackend {
     fn apply(&self, resource: &ResourceId, plan: &NormalizedConfig) -> Result<()> {
         match Self::parse_resource(resource)? {
             ResourceKind::Interface(guid) => {
-                self.apply_interface(&guid, &expected_interface_state(plan))?;
+                self.apply_interface(guid, &expected_interface_state(plan))?;
             }
-            ResourceKind::Nrpt { .. } => {
+            ResourceKind::Nrpt { key } => {
                 let expected = nrpt::rules_from_plan(plan, &self.owner);
-                let key = resource
-                    .as_str()
-                    .strip_prefix("windows:nrpt:")
-                    .expect("parsed as nrpt");
                 let Some(rule) = expected.iter().find(|rule| rule.key == key) else {
                     return Err(Error::invalid_config(format_args!(
                         "resource {resource} is not part of the desired configuration"
@@ -426,10 +425,10 @@ impl Backend for WindowsBackend {
             self.parse_snapshot(snapshot)?,
         ) {
             (ResourceKind::Interface(guid), WindowsSnapshot::Interface(before)) => {
-                self.restore_interface(&guid, &before.interface)?;
+                self.restore_interface(guid, &before.interface)?;
             }
-            (ResourceKind::Nrpt { key }, WindowsSnapshot::Nrpt(before)) => match before.rule {
-                Some(rule) => nrpt::write_rule(&rule, &self.owner, resource)?,
+            (ResourceKind::Nrpt { key }, WindowsSnapshot::Nrpt(before)) => match &before.rule {
+                Some(rule) => nrpt::write_rule(rule, &self.owner, resource)?,
                 None => nrpt::delete_rule(&key, &self.owner, resource)?,
             },
             _ => {
@@ -445,14 +444,7 @@ impl Backend for WindowsBackend {
     fn equivalent(&self, a: &PlatformSnapshot, b: &PlatformSnapshot) -> bool {
         match (self.parse_snapshot(a), self.parse_snapshot(b)) {
             (Ok(WindowsSnapshot::Interface(x)), Ok(WindowsSnapshot::Interface(y))) => {
-                normalized(&x.interface.ipv4_nameservers)
-                    == normalized(&y.interface.ipv4_nameservers)
-                    && normalized(&x.interface.ipv6_nameservers)
-                        == normalized(&y.interface.ipv6_nameservers)
-                    && normalized_suffixes(&x.interface.ipv4_search)
-                        == normalized_suffixes(&y.interface.ipv4_search)
-                    && normalized_suffixes(&x.interface.ipv6_search)
-                        == normalized_suffixes(&y.interface.ipv6_search)
+                x.interface.equivalent(&y.interface)
             }
             (Ok(WindowsSnapshot::Nrpt(x)), Ok(WindowsSnapshot::Nrpt(y))) => x == y,
             _ => false,
@@ -468,15 +460,9 @@ impl Backend for WindowsBackend {
                 let WindowsSnapshot::Interface(current) = current else {
                     return false;
                 };
-                let expected = expected_interface_state(plan);
-                normalized(&current.interface.ipv4_nameservers)
-                    == normalized(&expected.ipv4_nameservers)
-                    && normalized(&current.interface.ipv6_nameservers)
-                        == normalized(&expected.ipv6_nameservers)
-                    && normalized_suffixes(&current.interface.ipv4_search)
-                        == normalized_suffixes(&expected.ipv4_search)
-                    && normalized_suffixes(&current.interface.ipv6_search)
-                        == normalized_suffixes(&expected.ipv6_search)
+                current
+                    .interface
+                    .equivalent(&expected_interface_state(plan))
             }
             Ok(ResourceKind::Nrpt { key }) => {
                 let WindowsSnapshot::Nrpt(current) = current else {
@@ -499,11 +485,17 @@ impl Backend for WindowsBackend {
         match self.parse_snapshot(snapshot)? {
             WindowsSnapshot::Interface(state) => {
                 let mut nameservers = state.interface.ipv4_nameservers.clone().unwrap_or_default();
-                nameservers.extend(state.interface.ipv6_nameservers.clone().unwrap_or_default());
+                nameservers.extend(
+                    state
+                        .interface
+                        .ipv6_nameservers
+                        .as_deref()
+                        .unwrap_or_default(),
+                );
                 let mut search = state.interface.ipv4_search.clone().unwrap_or_default();
-                for suffix in state.interface.ipv6_search.clone().unwrap_or_default() {
-                    if !search.contains(&suffix) {
-                        search.push(suffix);
+                for suffix in state.interface.ipv6_search.as_deref().unwrap_or_default() {
+                    if !search.contains(suffix) {
+                        search.push(suffix.clone());
                     }
                 }
                 Ok(DnsConfig::from_parts(
@@ -515,7 +507,7 @@ impl Backend for WindowsBackend {
                 ))
             }
             WindowsSnapshot::Nrpt(state) => {
-                let Some(rule) = state.rule else {
+                let Some(rule) = &state.rule else {
                     return Ok(DnsConfig::from_parts(
                         scope.clone(),
                         Vec::new(),

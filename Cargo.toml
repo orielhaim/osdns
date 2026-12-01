@@ -18,15 +18,12 @@ default = []
 # Emit `tracing` events for transactions, recovery, and reconciliation.
 tracing = ["dep:tracing"]
 # In-memory backend and fault-injection utilities for testing. Not for production builds.
-test-util = []
+test-util = ["dep:resolv-conf"]
 
 [dependencies]
-atomic-write-file = "0.3"
-private-fs = "0.2.1"
-tempfile = "3"
+private-fs = "0.2.2"
 idna = "1"
 parking_lot = "0.12.5"
-resolv-conf = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -35,6 +32,13 @@ uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs", "process", "event", "pipe"] }
+
+[target.'cfg(not(windows))'.dependencies]
+resolv-conf = "0.7"
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd"))'.dependencies]
+atomic-write-file = "0.3"
+tempfile = "3"
 
 [target.'cfg(any(target_os = "freebsd", target_os = "netbsd"))'.dependencies]
 libc = "0.2"
@@ -49,9 +53,11 @@ netlink-sys = "0.9"
 zbus = "5"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-link = "0.100"
-windows-registry = "0.100"
-windows-result = "0.100"
+resolv-conf = { version = "0.7", optional = true }
+windows-link = "0.101"
+windows-registry = "0.101"
+windows-result = "0.101"
+windows-strings = "0.101"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.1"

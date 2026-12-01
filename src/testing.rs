@@ -56,7 +56,7 @@ pub fn parse_linux_domains_for_fuzzing(entries: &[String]) {
 /// Exercises pure Windows GUID and address-list parsing on Windows.
 #[cfg(target_os = "windows")]
 pub fn parse_windows_strings_for_fuzzing(text: &str) {
-    let _ = crate::platform::windows::interface::parse_guid(text);
+    let _ = crate::platform::windows::interface::parse_uuid(text);
     let _ = crate::platform::windows::interface::parse_address_list(text);
 }
 

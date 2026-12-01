@@ -1,5 +1,4 @@
 // API and type filters for osdns Windows sys bindings.
-// Blank lines and // comments are ignored.
 // Prefer short names; qualify only if the generator picks the wrong symbol.
 
 GetInterfaceDnsSettings
@@ -28,38 +27,35 @@ MIB_NOTIFICATION_TYPE
 AF_INET
 AF_INET6
 AF_UNSPEC
-IN6_ADDR
 
 CreateEventW
 SetEvent
 WaitForMultipleObjects
-CloseHandle
 INFINITE
 WAIT_OBJECT_0
+WAIT_FAILED
 
 RegNotifyChangeKeyValue
 KEY_NOTIFY
+REG_NOTIFY_THREAD_AGNOSTIC
 REG_NOTIFY_CHANGE_NAME
 REG_NOTIFY_CHANGE_LAST_SET
 
 SHGetKnownFolderPath
+FOLDERID_ProgramData
 KF_FLAG_DEFAULT
 CoTaskMemFree
-SHGetFolderPathW
-CSIDL_COMMON_APPDATA
-MAX_PATH
 
-ERROR_SUCCESS
 ERROR_ACCESS_DENIED
 ERROR_FILE_NOT_FOUND
 ERROR_BUFFER_OVERFLOW
-NO_ERROR
 
 RegCreateKeyExW
 REG_CREATED_NEW_KEY
 REG_OPTION_NON_VOLATILE
 KEY_READ
 KEY_WRITE
+DELETE
 KEY_WOW64_64KEY
 RegEnumKeyExW
 ERROR_NO_MORE_ITEMS

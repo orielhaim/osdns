@@ -44,9 +44,9 @@ jobs:
 
       - name: Windows bindings drift
         run: |
-          cargo run --manifest-path tools/win32-bindings/Cargo.toml
-          cargo run --manifest-path tools/win32-bindings/Cargo.toml
-          git diff --exit-code -- src/platform/windows/ffi/bindings.rs
+          cargo fmt --manifest-path tools/win32-bindings/Cargo.toml --check
+          cargo run --locked --manifest-path tools/win32-bindings/Cargo.toml
+          git diff --exit-code -- src/platform/windows/ffi/bindings.rs tools/win32-bindings/Cargo.lock
 
   verify:
     name: Verify / ${{ matrix.os }}
@@ -207,10 +207,21 @@ jobs:
       - name: Windows arch compile-check
         if: ${{ runner.os == 'Windows' }}
         shell: pwsh
+        env:
+          CC_aarch64_pc_windows_msvc: clang-cl
         run: |
           rustup target add aarch64-pc-windows-msvc i686-pc-windows-msvc
-          cargo check --locked --target aarch64-pc-windows-msvc --all-features
-          cargo check --locked --target i686-pc-windows-msvc --all-features
+          foreach ($target in 'i686-pc-windows-msvc', 'x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc') {
+            cargo check --locked --target $target --all-targets --all-features
+            if ($LASTEXITCODE -ne 0) { throw "cargo check failed for $target" }
+          }
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+        if: ${{ runner.os == 'Windows' }}
+
+      - name: MSRV / Windows
+        if: ${{ runner.os == 'Windows' }}
+        run: cargo +1.95.0 check --locked --all-features --all-targets
 
       - name: Windows dependency graph assertions
         if: ${{ runner.os == 'Windows' }}
@@ -220,11 +231,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'cargo tree failed' }
           $direct = cargo tree --locked --all-features --edges normal --depth 1 --prefix none 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) { throw 'direct cargo tree failed' }
+          $production = cargo tree --locked --no-default-features --edges normal --depth 1 --prefix none 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw 'production cargo tree failed' }
           if ($direct -match '(?m)^windows(?:-sys)? v') { throw 'direct Windows bindings must use generated FFI and windows-link' }
+          if ($production -match '(?m)^(?:atomic-write-file|resolv-conf|tempfile) v') { throw 'Unix filesystem and parser dependencies must be absent from Windows production builds' }
           if ($tree -match '(^|\s)tokio v') { throw 'tokio must not appear' }
           if ($tree -match 'rtnetlink') { throw 'rtnetlink must not appear on Windows' }
-          if ($direct -notmatch '(?m)^windows-registry v0\.100\.') { throw 'windows-registry 0.100 missing' }
-          if ($direct -notmatch '(?m)^windows-link v0\.100\.') { throw 'windows-link 0.100 missing' }
+          foreach ($crate in 'windows-link', 'windows-registry', 'windows-result', 'windows-strings') {
+            if ($direct -notmatch "(?m)^${crate} v0\.101\.") { throw "$crate 0.101 missing" }
+          }
+          if ($direct -notmatch '(?m)^private-fs v0\.2\.2(?:\s|$)') { throw 'private-fs 0.2.2 missing' }
           Write-Host 'dependency assertions ok'
   freebsd:
     name: FreeBSD 15.1 x86_64

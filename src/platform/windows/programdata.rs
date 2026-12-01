@@ -1,93 +1,55 @@
 //! Machine-wide ProgramData resolution for the global lock namespace.
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::ptr::null_mut;
+
+use windows_strings::PCWSTR;
 
 use crate::error::{Error, Result};
 use crate::platform::windows::error::check_hresult;
-use crate::platform::windows::ffi::{
-    self, CSIDL_COMMON_APPDATA, FOLDERID_PROGRAM_DATA, HANDLE, HWND, KF_FLAG_DEFAULT, MAX_PATH,
-    PWSTR, wide_to_path,
-};
+use crate::platform::windows::ffi::{self, FOLDERID_ProgramData, KF_FLAG_DEFAULT, PWSTR};
 
-/// Resolves the machine ProgramData directory.
-///
-/// Prefers `SHGetKnownFolderPath(FOLDERID_ProgramData)`. If that fails (some
-/// restricted hosts return `ERROR_FILE_NOT_FOUND` for known-folder ids), falls
-/// back to `SHGetFolderPathW(CSIDL_COMMON_APPDATA)`. Never reads environment
-/// variables, which can silently convert the global lock namespace into a
-/// per-user path.
 pub(crate) fn program_data_dir() -> Result<PathBuf> {
-    match known_folder_program_data() {
-        Ok(path) => Ok(path),
-        Err(known_error) => match sh_get_folder_program_data() {
-            Ok(path) => Ok(path),
-            Err(folder_error) => Err(Error::RequiresPrivilege(format!(
-                "cannot resolve the machine ProgramData folder for the global lock namespace: known-folder={known_error}; csidl={folder_error}"
-            ))),
-        },
-    }
-}
-
-fn known_folder_program_data() -> Result<PathBuf> {
-    let mut path_ptr: PWSTR = std::ptr::null_mut();
+    let mut path_ptr = ShellPath(null_mut());
     // SAFETY: known-folder id is static; output is CoTaskMem-owned and freed below.
     let status = unsafe {
         ffi::SHGetKnownFolderPath(
-            &FOLDERID_PROGRAM_DATA,
-            KF_FLAG_DEFAULT,
-            std::ptr::null_mut::<core::ffi::c_void>() as HANDLE,
-            &mut path_ptr,
+            &FOLDERID_ProgramData,
+            KF_FLAG_DEFAULT as u32,
+            null_mut(),
+            &mut path_ptr.0,
         )
     };
-    if let Err(error) = check_hresult(status, "SHGetKnownFolderPath(ProgramData)") {
-        free_known_folder(path_ptr);
-        return Err(error);
-    }
-    if path_ptr.is_null() {
+    check_hresult(status, "SHGetKnownFolderPath(ProgramData)").map_err(|error| {
+        Error::RequiresPrivilege(format!(
+            "cannot resolve the machine ProgramData folder for the global lock namespace: {error}"
+        ))
+    })?;
+    if path_ptr.0.is_null() {
         return Err(Error::RequiresPrivilege(
             "SHGetKnownFolderPath returned a null ProgramData path".to_string(),
         ));
     }
-    // SAFETY: non-null path from SHGetKnownFolderPath.
-    let path = unsafe { wide_to_path(path_ptr) };
-    free_known_folder(path_ptr);
-    if path.as_os_str().is_empty() {
+    let path = PCWSTR::from_raw(path_ptr.0);
+    // SAFETY: the shell returned a non-null string owned by path_ptr.
+    let wide = unsafe { path.as_wide() };
+    if wide.is_empty() {
         return Err(Error::RequiresPrivilege(
             "the machine ProgramData folder resolved empty; refusing a per-user lock namespace"
                 .to_string(),
         ));
     }
-    Ok(path)
+    Ok(OsString::from_wide(wide).into())
 }
 
-fn sh_get_folder_program_data() -> Result<PathBuf> {
-    let mut buffer = vec![0u16; MAX_PATH as usize + 1];
-    // SAFETY: buffer is writable MAX_PATH+NUL wide storage for the API.
-    let status = unsafe {
-        ffi::SHGetFolderPathW(
-            std::ptr::null_mut::<core::ffi::c_void>() as HWND,
-            CSIDL_COMMON_APPDATA,
-            std::ptr::null_mut::<core::ffi::c_void>() as HANDLE,
-            0,
-            buffer.as_mut_ptr(),
-        )
-    };
-    check_hresult(status, "SHGetFolderPathW(CSIDL_COMMON_APPDATA)")?;
-    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
-    let path = PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
-    if path.as_os_str().is_empty() {
-        return Err(Error::RequiresPrivilege(
-            "the machine ProgramData folder resolved empty; refusing a per-user lock namespace"
-                .to_string(),
-        ));
-    }
-    Ok(path)
-}
+struct ShellPath(PWSTR);
 
-fn free_known_folder(pointer: PWSTR) {
-    if !pointer.is_null() {
-        // SAFETY: pointer came from SHGetKnownFolderPath / CoTaskMemAlloc.
-        unsafe { ffi::CoTaskMemFree(pointer.cast()) };
+impl Drop for ShellPath {
+    fn drop(&mut self) {
+        // SAFETY: the pointer is null or allocated by the shell via CoTaskMemAlloc.
+        unsafe { ffi::CoTaskMemFree(self.0.cast()) };
     }
 }
 

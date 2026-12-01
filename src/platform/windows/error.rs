@@ -10,8 +10,6 @@ use windows_result::{Error as WinError, HRESULT, NTSTATUS, WIN32_ERROR};
 use crate::capability::BackendKind;
 use crate::error::{Error, Result};
 
-use super::ffi::ERROR_FILE_NOT_FOUND;
-
 /// Success is `0` for Win32, LSTATUS, and the IP Helper APIs typed as NTSTATUS.
 ///
 /// Learn documents several IP Helper calls as returning `NO_ERROR`. Real builds
@@ -26,12 +24,9 @@ pub(crate) fn check_status(status: i32, operation: &str) -> Result<()> {
 }
 
 pub(crate) fn check_hresult(status: i32, operation: &str) -> Result<()> {
-    let hr = HRESULT(status);
-    if hr.is_ok() {
-        Ok(())
-    } else {
-        Err(map_error(WinError::from_hresult(hr), operation))
-    }
+    HRESULT(status)
+        .ok()
+        .map_err(|error| map_error(error, operation))
 }
 
 pub(crate) fn from_status(status: i32, operation: &str) -> Error {
@@ -43,59 +38,39 @@ pub(crate) fn from_status(status: i32, operation: &str) -> Error {
 }
 
 pub(crate) fn map_error(error: WinError, operation: &str) -> Error {
-    let io = IoError::from(error.clone());
+    let status = format_status(&error);
+    let io = IoError::from(error);
     match io.kind() {
         ErrorKind::PermissionDenied => Error::RequiresPrivilege(format!(
-            "{operation} requires administrator privileges (windows status {})",
-            format_status(&error)
+            "{operation} requires administrator privileges (windows status {status})"
         )),
         ErrorKind::NotFound => Error::Platform {
             backend: BackendKind::WindowsIpHelper,
-            message: format!(
-                "{operation} not found (windows status {})",
-                format_status(&error)
-            ),
+            message: format!("{operation} not found (windows status {status})"),
         },
         _ => Error::Platform {
             backend: BackendKind::WindowsIpHelper,
-            message: format!(
-                "{operation} failed with windows status {} ({})",
-                format_status(&error),
-                io
-            ),
+            message: format!("{operation} failed with windows status {status} ({io})"),
         },
     }
 }
 
 pub(crate) fn registry_not_found(error: &WinError) -> bool {
     IoError::from(error.clone()).kind() == ErrorKind::NotFound
-        || win32_code(error) == Some(ERROR_FILE_NOT_FOUND as u32)
 }
 
 fn format_status(error: &WinError) -> String {
-    if let Some(code) = win32_code(error) {
+    if let Some(code) = WIN32_ERROR::from_error(error) {
         format!("0x{:08X} / win32 {code}", error.code().0 as u32)
     } else {
         format!("0x{:08X}", error.code().0 as u32)
     }
 }
 
-fn win32_code(error: &WinError) -> Option<u32> {
-    let hr = error.code().0 as u32;
-    // HRESULT_FROM_WIN32 packs facility Win32 as 0x8007xxxx.
-    if hr & 0xFFFF_0000 == 0x8007_0000 {
-        return Some(hr & 0xFFFF);
-    }
-    if hr < 0x1_0000 {
-        return Some(hr);
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::windows::ffi::ERROR_ACCESS_DENIED;
+    use crate::platform::windows::ffi::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND};
 
     #[test]
     fn access_denied_is_privilege_without_string_matching() {

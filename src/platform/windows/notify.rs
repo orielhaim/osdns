@@ -4,20 +4,21 @@
 //! Callbacks only publish into the manager's bounded event sink, and
 //! notifications are never cancelled from inside their own callback.
 
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
 
-use windows_registry::Key;
+use windows_registry::{Key, Type};
 
 use crate::capability::BackendKind;
 use crate::error::{Error, Result};
 use crate::ownership::ResourceId;
 use crate::platform::windows::error::{check_status, map_error};
 use crate::platform::windows::ffi::{
-    self, ADDRESS_FAMILY, AF_UNSPEC, BOOL, GUID, HANDLE, INFINITE, MIB_IPINTERFACE_ROW,
-    MIB_NOTIFICATION_TYPE, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME, WAIT_OBJECT_0,
-    open_hklm,
+    self, ADDRESS_FAMILY, AF_UNSPEC, GUID, HANDLE, INFINITE, MIB_IPINTERFACE_ROW,
+    MIB_NOTIFICATION_TYPE, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
+    REG_NOTIFY_THREAD_AGNOSTIC, WAIT_FAILED, WAIT_OBJECT_0, open_hklm,
 };
 use crate::watch::DnsEvent;
 
@@ -30,7 +31,7 @@ fn resource_from_row(row: &MIB_IPINTERFACE_ROW) -> Option<ResourceId> {
     if status != 0 {
         return None;
     }
-    let text = crate::platform::windows::interface::guid_to_string(&guid);
+    let text = super::interface::guid_uuid(&guid);
     ResourceId::new(format!("windows:interface:{text}")).ok()
 }
 
@@ -40,55 +41,53 @@ struct IpNotifyContext {
 }
 
 unsafe extern "system" fn ip_interface_callback(
-    caller_context: *const core::ffi::c_void,
-    row: *const MIB_IPINTERFACE_ROW,
+    caller_context: *mut core::ffi::c_void,
+    row: *mut MIB_IPINTERFACE_ROW,
     _notification_type: MIB_NOTIFICATION_TYPE,
 ) {
     // SAFETY: context came from Box::into_raw and lives until cancel completes
     // on a different thread.
-    let context = unsafe { &*(caller_context as *const IpNotifyContext) };
+    let context = unsafe { &*caller_context.cast::<IpNotifyContext>() };
     if context.flag.load(Ordering::Acquire) {
         return;
     }
-    // SAFETY: the OS passes a valid row for the duration of the callback.
-    let row = unsafe { &*row };
-    if let Some(resource) = resource_from_row(row) {
+    // SAFETY: a non-null row is valid for the duration of the callback.
+    if let Some(resource) = unsafe { row.as_ref() }.and_then(resource_from_row) {
         (context.callback)(&DnsEvent::ResourceChanged { resource });
     }
 }
 
-struct OwnedHandle(HANDLE);
-
-// SAFETY: kernel HANDLEs may be moved between threads; exclusive ownership is
-// maintained by this wrapper.
-unsafe impl Send for OwnedHandle {}
-
-impl OwnedHandle {
-    fn from_create_event() -> Result<Self> {
-        // SAFETY: unnamed auto-reset event; NULL attributes / name.
-        let handle = unsafe { ffi::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
-        if handle.is_null() {
-            return Err(Error::Platform {
-                backend: BackendKind::WindowsIpHelper,
-                message: "CreateEventW returned NULL".to_string(),
-            });
-        }
-        Ok(Self(handle))
+fn create_event() -> Result<OwnedHandle> {
+    // SAFETY: unnamed auto-reset event with default security.
+    let handle = unsafe { ffi::CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null()) };
+    if handle.is_null() {
+        return Err(map_error(
+            windows_result::Error::from_thread(),
+            "CreateEventW",
+        ));
     }
-
-    fn as_raw(&self) -> HANDLE {
-        self.0
-    }
+    // SAFETY: CreateEventW transferred ownership of a valid kernel handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-impl Drop for OwnedHandle {
+struct IpRegistration {
+    handle: HANDLE,
+    context: *mut IpNotifyContext,
+}
+
+// SAFETY: the registration can be cancelled from a different thread. Its
+// context is shared with callbacks until cancellation succeeds.
+unsafe impl Send for IpRegistration {}
+
+impl Drop for IpRegistration {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: we own the handle and close it exactly once.
-            unsafe {
-                let _ = ffi::CloseHandle(self.0);
-            }
-            self.0 = std::ptr::null_mut();
+        // SAFETY: the context remains live until successful cancellation.
+        unsafe { (*self.context).flag.store(true, Ordering::Release) };
+        if unsafe { ffi::CancelMibChangeNotify2(self.handle) } == 0 {
+            // SAFETY: successful cancellation drains all callbacks.
+            unsafe { drop(Box::from_raw(self.context)) };
+        } else {
+            osdns_warn!("IP Helper refused cancellation; callback storage must remain allocated");
         }
     }
 }
@@ -97,18 +96,15 @@ pub(crate) fn start_ip_interface_watch(
     flag: Arc<std::sync::atomic::AtomicBool>,
     callback: Arc<dyn Fn(&DnsEvent) + Send + Sync>,
 ) -> Result<Box<dyn FnOnce() + Send>> {
-    let context = Box::into_raw(Box::new(IpNotifyContext {
-        callback,
-        flag: flag.clone(),
-    }));
+    let context = Box::into_raw(Box::new(IpNotifyContext { callback, flag }));
 
     let mut notification: HANDLE = std::ptr::null_mut();
     let status = unsafe {
         ffi::NotifyIpInterfaceChange(
             AF_UNSPEC as ADDRESS_FAMILY,
             Some(ip_interface_callback),
-            context as *const core::ffi::c_void,
-            false,
+            context.cast(),
+            0,
             &mut notification,
         )
     };
@@ -118,52 +114,39 @@ pub(crate) fn start_ip_interface_watch(
         return Err(error);
     }
 
-    // SAFETY: notification handle is valid until CancelMibChangeNotify2; cancel
-    // runs once on the caller thread, never inside the callback.
-    struct SendHandle(HANDLE);
-    unsafe impl Send for SendHandle {}
-    impl SendHandle {
-        fn cancel(self) -> bool {
-            // SAFETY: this registration handle was returned by IP Helper and is cancelled once.
-            unsafe { ffi::CancelMibChangeNotify2(self.0) == 0 }
-        }
-    }
-    struct SendContext(*mut IpNotifyContext);
-    unsafe impl Send for SendContext {}
-    impl SendContext {
-        fn release(self) {
-            unsafe { drop(Box::from_raw(self.0)) };
-        }
-    }
-    let wrapped = SendHandle(notification);
-    let context = SendContext(context);
-    Ok(Box::new(move || {
-        flag.store(true, Ordering::Release);
-        if wrapped.cancel() {
-            context.release();
-        } else {
-            // The OS may still dereference this context; retain it with delivery disabled.
-            osdns_warn!("IP Helper refused cancellation; callback storage must remain allocated");
-        }
-    }))
+    let registration = IpRegistration {
+        handle: notification,
+        context,
+    };
+    Ok(Box::new(move || drop(registration)))
 }
 
 struct RegistryWatch {
     notify_event: OwnedHandle,
-    cancel_event: HANDLE,
+    cancel_event: Arc<OwnedHandle>,
     key: Key,
 }
 
-// SAFETY: the worker takes exclusive ownership of the event handles and Key;
-// cancel only signals cancel_event after registration, and Key is Send.
-unsafe impl Send for RegistryWatch {}
-
 impl RegistryWatch {
-    fn wait(&self) -> bool {
-        let handles = [self.notify_event.as_raw(), self.cancel_event];
+    fn wait(&self) -> Result<bool> {
+        let handles = [
+            self.cancel_event.as_raw_handle(),
+            self.notify_event.as_raw_handle(),
+        ];
         // SAFETY: both handles are valid event handles owned by this watcher.
         let waited = unsafe { ffi::WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-        waited == WAIT_OBJECT_0 as u32
+        match waited.wrapping_sub(WAIT_OBJECT_0 as u32) {
+            0 => Ok(false),
+            1 => Ok(true),
+            status if status == WAIT_FAILED => Err(map_error(
+                windows_result::Error::from_thread(),
+                "WaitForMultipleObjects (NRPT watch)",
+            )),
+            status => Err(Error::platform(
+                BackendKind::WindowsIpHelper,
+                format_args!("unexpected NRPT wait result {status:#x}"),
+            )),
+        }
     }
 }
 
@@ -171,44 +154,35 @@ pub(crate) fn start_nrpt_registry_watch(
     flag: Arc<std::sync::atomic::AtomicBool>,
     callback: Arc<dyn Fn(&DnsEvent) + Send + Sync>,
 ) -> Result<Box<dyn FnOnce() + Send>> {
-    let notify_event = OwnedHandle::from_create_event()?;
-    let cancel_event = OwnedHandle::from_create_event()?;
-
-    let key = match open_hklm(NRPT_WATCH_KEY, false) {
-        Ok(key) => key,
-        Err(error) => {
-            return Err(map_error(error, "RegOpenKey (NRPT watch)"));
-        }
-    };
-
-    let cancel_raw = cancel_event.as_raw();
+    let cancel_event = Arc::new(create_event()?);
     let watch = RegistryWatch {
-        notify_event,
-        cancel_event: cancel_raw,
-        key,
+        notify_event: create_event()?,
+        cancel_event: Arc::clone(&cancel_event),
+        key: windows_registry::LOCAL_MACHINE
+            .options()
+            .access(ffi::KEY_NOTIFY as u32)
+            .wow64_64()
+            .open(NRPT_WATCH_KEY)
+            .map_err(|error| map_error(error, "RegOpenKey (NRPT watch)"))?,
     };
-    // Keep cancel_event alive via OwnedHandle moved into the cancel closure.
-    // The worker owns notify_event + Key; cancel_event is shared by raw handle
-    // until the worker exits after SetEvent.
-    let cancel_owner = cancel_event;
-
-    if let Err(error) = rearm_notify(&watch) {
-        drop(watch);
-        drop(cancel_owner);
-        return Err(error);
-    }
+    rearm_notify(&watch)?;
 
     let worker_flag = flag.clone();
     let initial = snapshot_nrpt_rule_states()?;
-    let worker = match thread::Builder::new()
+    let worker = thread::Builder::new()
         .name("osdns-nrpt-watch".to_string())
         .spawn(move || {
             let _lifetime = crate::watch::WatchWorker(Arc::clone(&worker_flag));
             let watch = watch;
             let mut seen = initial;
             loop {
-                if !watch.wait() {
-                    break;
+                match watch.wait() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(_error) => {
+                        osdns_warn!(error = %_error, "NRPT notification wait failed");
+                        break;
+                    }
                 }
                 if worker_flag.load(Ordering::Acquire) {
                     break;
@@ -225,39 +199,28 @@ pub(crate) fn start_nrpt_registry_watch(
                     }
                 };
                 for (key, removed) in diff_rule_states(&seen, &current) {
-                    continue_with(&callback, &key, removed);
+                    continue_with(&callback, key, removed);
                 }
                 seen = current;
             }
-            // Key + notify_event drop here after the wait loop exits.
-        }) {
-        Ok(worker) => worker,
-        Err(error) => {
-            // `watch` was moved into the closure and dropped when spawn failed.
-            drop(cancel_owner);
-            return Err(Error::Platform {
-                backend: BackendKind::WindowsIpHelper,
-                message: format!("cannot spawn registry watch thread: {error}"),
-            });
-        }
-    };
+        })
+        .map_err(|error| {
+            Error::platform(
+                BackendKind::WindowsIpHelper,
+                format_args!("cannot spawn registry watch thread: {error}"),
+            )
+        })?;
 
-    struct SendEvent(HANDLE);
-    unsafe impl Send for SendEvent {}
-    impl SendEvent {
-        fn signal(self) {
-            // SAFETY: cancel event remains open until the worker joins.
-            unsafe {
-                let _ = ffi::SetEvent(self.0);
-            }
-        }
-    }
-    let signal = SendEvent(cancel_raw);
     Ok(Box::new(move || {
         flag.store(true, Ordering::Release);
-        signal.signal();
+        // SAFETY: both the worker and this closure own the event.
+        if let Err(_error) =
+            windows_result::BOOL(unsafe { ffi::SetEvent(cancel_event.as_raw_handle()) }).ok()
+        {
+            osdns_warn!(error = %_error, "NRPT watcher cancellation signal failed");
+            return;
+        }
         let _ = worker.join();
-        drop(cancel_owner);
     }))
 }
 
@@ -265,11 +228,12 @@ fn rearm_notify(watch: &RegistryWatch) -> Result<()> {
     // SAFETY: key.as_raw() is valid for the Key's lifetime; event is owned.
     let status = unsafe {
         ffi::RegNotifyChangeKeyValue(
-            watch.key.as_raw(),
-            1 as BOOL,
-            (REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET) as u32,
-            watch.notify_event.as_raw(),
-            1 as BOOL,
+            watch.key.as_raw().cast(),
+            1,
+            (REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC)
+                as u32,
+            watch.notify_event.as_raw_handle(),
+            1,
         )
     };
     check_status(status, "RegNotifyChangeKeyValue")
@@ -287,7 +251,7 @@ fn continue_with(callback: &Arc<dyn Fn(&DnsEvent) + Send + Sync>, key: &str, rem
     callback(&event);
 }
 
-type RuleValues = Vec<Option<(windows_registry::Type, Vec<u8>)>>;
+type RuleValues = Vec<Option<(Type, Vec<u8>)>>;
 
 fn rule_fingerprint(key: &Key) -> Result<RuleValues> {
     [
@@ -340,7 +304,7 @@ fn key_names(key: &Key) -> Result<Vec<String>> {
                 index,
                 name.as_mut_ptr(),
                 &mut len,
-                std::ptr::null(),
+                std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -359,19 +323,19 @@ fn key_names(key: &Key) -> Result<Vec<String>> {
     unreachable!()
 }
 
-fn diff_rule_states<T: PartialEq>(
-    previous: &std::collections::BTreeMap<String, T>,
-    current: &std::collections::BTreeMap<String, T>,
-) -> Vec<(String, bool)> {
+fn diff_rule_states<'a, T: PartialEq>(
+    previous: &'a std::collections::BTreeMap<String, T>,
+    current: &'a std::collections::BTreeMap<String, T>,
+) -> Vec<(&'a str, bool)> {
     let mut out = Vec::new();
     for (key, fingerprint) in current {
         if previous.get(key) != Some(fingerprint) {
-            out.push((key.clone(), false));
+            out.push((key.as_str(), false));
         }
     }
     for key in previous.keys() {
         if !current.contains_key(key) {
-            out.push((key.clone(), true));
+            out.push((key.as_str(), true));
         }
     }
     out
@@ -393,8 +357,8 @@ mod tests {
         let previous = states(&[("rule-a", "v1")]);
         let current = states(&[("rule-b", "v1")]);
         let diff = diff_rule_states(&previous, &current);
-        assert!(diff.contains(&("rule-b".to_string(), false)));
-        assert!(diff.contains(&("rule-a".to_string(), true)));
+        assert!(diff.contains(&("rule-b", false)));
+        assert!(diff.contains(&("rule-a", true)));
     }
 
     #[test]
@@ -402,7 +366,7 @@ mod tests {
         let previous = states(&[("rule-a", "servers=1.1.1.1;names=.corp.example")]);
         let current = states(&[("rule-a", "servers=8.8.8.8;names=.corp.example")]);
         let diff = diff_rule_states(&previous, &current);
-        assert_eq!(diff, vec![("rule-a".to_string(), false)]);
+        assert_eq!(diff, vec![("rule-a", false)]);
     }
 
     #[test]

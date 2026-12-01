@@ -15,8 +15,8 @@ use crate::capability::BackendKind;
 use crate::error::{ConflictReason, Error, Result};
 use crate::ownership::ResourceId;
 use crate::platform::windows::error::{map_error, registry_not_found};
-use crate::platform::windows::ffi::{self, GUID, create_hklm, open_hklm};
-use crate::platform::windows::interface::{guid_from_u128, guid_to_string};
+use crate::platform::windows::ffi::{self, create_hklm, open_hklm};
+use uuid::Uuid;
 
 pub(super) const NRPT_BASE: &str =
     r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
@@ -41,10 +41,10 @@ pub(crate) fn marker_for(owner: &str) -> String {
 
 const RULE_KEY_NAMESPACE: u128 = 0x6f73_646e_7372_7074_5f6e_7370_0000_0001;
 
-fn rule_key(owner: &str, namespaces: &[String]) -> GUID {
-    let seed_namespace = uuid::Uuid::from_u128(RULE_KEY_NAMESPACE);
+fn rule_key(owner: &str, namespaces: &[String]) -> Uuid {
+    let seed_namespace = Uuid::from_u128(RULE_KEY_NAMESPACE);
     let name = format!("osdns-nrpt\x00{owner}\x00{}", namespaces.join("\u{1f}"));
-    guid_from_u128(uuid::Uuid::new_v5(&seed_namespace, name.as_bytes()).as_u128())
+    Uuid::new_v5(&seed_namespace, name.as_bytes())
 }
 
 fn open_nrpt_base(write: bool) -> windows_registry::Result<Key> {
@@ -57,19 +57,19 @@ fn create_rule_key(key: &str) -> Result<(Key, bool)> {
 }
 
 fn create_child_key(base: &Key, key: &str) -> Result<(Key, bool)> {
-    let name: Vec<u16> = key.encode_utf16().chain(Some(0)).collect();
+    let name = windows_strings::HSTRING::from(key);
     let mut raw = std::ptr::null_mut();
     let mut disposition = 0;
     // SAFETY: base and name are live, outputs are writable; success transfers one HKEY.
     let status = unsafe {
         ffi::RegCreateKeyExW(
-            base.as_raw(),
+            base.as_raw().cast(),
             name.as_ptr(),
             0,
             std::ptr::null(),
             ffi::REG_OPTION_NON_VOLATILE as u32,
-            (ffi::KEY_READ | ffi::KEY_WRITE | ffi::KEY_WOW64_64KEY) as u32 | 0x0001_0000,
-            std::ptr::null(),
+            (ffi::KEY_READ | ffi::KEY_WRITE | ffi::KEY_WOW64_64KEY | ffi::DELETE) as u32,
+            std::ptr::null_mut(),
             &mut raw,
             &mut disposition,
         )
@@ -77,7 +77,7 @@ fn create_child_key(base: &Key, key: &str) -> Result<(Key, bool)> {
     super::error::check_status(status, "NRPT create")?;
     // SAFETY: the successful create call transferred the returned handle.
     Ok((
-        unsafe { Key::from_raw(raw) },
+        unsafe { Key::from_raw(raw.cast()) },
         disposition == ffi::REG_CREATED_NEW_KEY as u32,
     ))
 }
@@ -114,7 +114,7 @@ pub(crate) fn rules_from_plan(
         .map(|chunk| {
             let key = rule_key(owner, &chunk);
             NrptRule {
-                key: guid_to_string(&key),
+                key: key.to_string(),
                 version: 1,
                 config_options: CONFIG_OPTIONS_OVERRIDE,
                 namespaces: chunk,
@@ -150,17 +150,11 @@ pub(crate) fn write_rule(rule: &NrptRule, owner: &str, resource: &ResourceId) ->
 }
 
 fn delete_created_key(key: &Key) -> Result<()> {
-    windows_link::link!("ntdll.dll" "system" fn NtDeleteKey(key: *mut core::ffi::c_void) -> i32);
+    windows_link::link!("ntdll.dll" "system" fn NtDeleteKey(key: ffi::HANDLE) -> ffi::NTSTATUS);
     // SAFETY: this handle refers to the exact newly created object and carries DELETE.
-    let status = unsafe { NtDeleteKey(key.as_raw()) };
-    if status >= 0 {
-        Ok(())
-    } else {
-        Err(Error::platform(
-            BackendKind::WindowsIpHelper,
-            format_args!("NtDeleteKey failed with NTSTATUS {status:#x}"),
-        ))
-    }
+    windows_result::NTSTATUS(unsafe { NtDeleteKey(key.as_raw()) })
+        .ok()
+        .map_err(|error| map_error(error, "NtDeleteKey"))
 }
 
 fn write_rule_values(dnskey: &Key, rule: &NrptRule, previous: Option<&NrptRule>) -> Result<()> {
@@ -173,12 +167,6 @@ fn write_rule_values_with(
     previous: Option<&NrptRule>,
     mut before_write: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
-    let servers = rule
-        .servers
-        .iter()
-        .map(|ip| ip.to_string())
-        .collect::<Vec<_>>()
-        .join(";");
     if let Some(before) = previous {
         if before.key != rule.key
             || before.version != rule.version
@@ -197,7 +185,10 @@ fn write_rule_values_with(
         // Only this value can change for a validated existing rule; publish it once.
         before_write("GenericDNSServers")?;
         dnskey
-            .set_string("GenericDNSServers", servers)
+            .set_string(
+                "GenericDNSServers",
+                super::join_addresses(&rule.servers, ';'),
+            )
             .map_err(|e| map_error(e, "NRPT update GenericDNSServers"))?;
         before_write("AfterGenericDNSServers")?;
         return Ok(());
@@ -211,13 +202,16 @@ fn write_rule_values_with(
         .set_u32("Version", rule.version)
         .map_err(|e| map_error(e, "NRPT set Version"))?;
     before_write("Name")?;
-    let namespace_refs: Vec<&str> = rule.namespaces.iter().map(|s| s.as_str()).collect();
+    let namespaces: Vec<_> = rule.namespaces.iter().map(String::as_str).collect();
     dnskey
-        .set_multi_string("Name", &namespace_refs)
+        .set_multi_string("Name", &namespaces)
         .map_err(|e| map_error(e, "NRPT set Name"))?;
     before_write("GenericDNSServers")?;
     dnskey
-        .set_string("GenericDNSServers", servers)
+        .set_string(
+            "GenericDNSServers",
+            super::join_addresses(&rule.servers, ';'),
+        )
         .map_err(|e| map_error(e, "NRPT set GenericDNSServers"))?;
     before_write("DisplayName")?;
     dnskey
@@ -308,8 +302,6 @@ fn occupied(resource: &ResourceId, marker: &str) -> Error {
 }
 
 fn read_rule_values(rule_key: &Key, key: &str, comment: String) -> Result<NrptRule> {
-    // windows-registry 0.100 strictly parses REG_MULTI_SZ (double-NUL, UTF-16).
-    // Malformed values are errors, not absence.
     let namespaces = rule_key
         .get_multi_string("Name")
         .map_err(|e| map_error(e, "NRPT read Name"))?;
@@ -361,7 +353,10 @@ pub(crate) fn validate_rule(rule: &NrptRule, owner: &str) -> Result<()> {
                     .is_some_and(|domain| !domain.is_root() && namespace == &format!(".{domain}"))
         });
     if !valid_namespaces
-        || rule.key != guid_to_string(&rule_key(owner, &rule.namespaces))
+        || rule_key(owner, &rule.namespaces)
+            .hyphenated()
+            .encode_lower(&mut Uuid::encode_buffer())
+            != rule.key.as_str()
         || rule.comment != marker_for(owner)
         || rule.servers.is_empty()
         || rule.servers.iter().any(|server| server.is_unspecified())

@@ -6,6 +6,7 @@ pub(crate) mod fake;
 pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[cfg(any(not(windows), feature = "test-util"))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod text_config;
 #[cfg(any(target_os = "freebsd", target_os = "linux", target_os = "netbsd"))]

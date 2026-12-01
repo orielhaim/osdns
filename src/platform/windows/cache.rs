@@ -4,40 +4,22 @@
 
 use crate::error::Result;
 use crate::platform::windows::error::map_error;
-use windows_result::{Error as WinError, WIN32_ERROR};
+use windows_result::BOOL;
 
 // DnsFlushResolverCache is exported by dnsapi.dll but is absent from the
-// public Win32 metadata consumed by windows-bindgen 0.100.
+// public Win32 metadata consumed by windows-bindgen 0.101.
 windows_link::link!("dnsapi.dll" "system" fn DnsFlushResolverCache() -> i32);
-
-pub(crate) fn flush_succeeded(status: i32) -> bool {
-    status != 0
-}
 
 pub(crate) fn flush() -> Result<()> {
     // SAFETY: the function takes no parameters and touches no caller memory.
     let status = unsafe { DnsFlushResolverCache() };
-    if flush_succeeded(status) {
-        return Ok(());
-    }
-    let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(1) as u32;
-    match map_error(WinError::from(WIN32_ERROR(code)), "DnsFlushResolverCache") {
-        crate::error::Error::Platform { backend, message } => Err(crate::error::Error::Platform {
-            backend,
-            message: format!("{message} (is the DNS Client service running?)"),
-        }),
-        other => Err(other),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::flush_succeeded;
-
-    #[test]
-    fn bool_true_is_success() {
-        assert!(flush_succeeded(1));
-        assert!(flush_succeeded(-1));
-        assert!(!flush_succeeded(0));
-    }
+    BOOL(status)
+        .ok()
+        .map_err(|error| match map_error(error, "DnsFlushResolverCache") {
+            crate::error::Error::Platform { backend, message } => crate::error::Error::Platform {
+                backend,
+                message: format!("{message} (is the DNS Client service running?)"),
+            },
+            other => other,
+        })
 }
