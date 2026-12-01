@@ -49,7 +49,9 @@ inotify = { version = "0.11", default-features = false }
 netlink-packet-core = "0.9"
 netlink-packet-route = "0.34.0"
 netlink-sys = "0.9"
-zbus = "5"
+futures-lite = { version = "2", default-features = false }
+zbus = { version = "6.6.0", default-features = false, features = ["default-rt", "proxy"] }
+zruntime = { version = "0.2", default-features = false, features = ["event", "lock"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 resolv-conf = { version = "0.7", optional = true }

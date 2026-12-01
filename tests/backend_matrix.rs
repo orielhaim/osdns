@@ -352,6 +352,13 @@ fn matrix_systemd_resolved_lifecycle() {
             baseline_handles
         );
     }
+    assert_dbus_watch(&manager, &resource, &scope, |server| {
+        let status = std::process::Command::new("resolvectl")
+            .args(["dns", target.name.to_str().unwrap(), server])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    });
 }
 
 #[test]
@@ -360,33 +367,124 @@ fn matrix_network_manager_lifecycle() {
     if !mutation_gate_open() {
         return;
     }
-    let (manager, _state_dir) = match pinned_manager("matrix-nm", BackendKind::NetworkManager) {
-        Ok(pair) => pair,
-        Err(Error::BackendUnavailable(_)) => {
-            // NM not running on this VM: the availability check is the point.
-            return;
-        }
-        Err(error) => panic!("unexpected error: {error}"),
-    };
-    let Some(target) = up_interface(&manager) else {
-        return;
-    };
+    let (manager, _state_dir) = pinned_manager("matrix-nm", BackendKind::NetworkManager).unwrap();
+    let target = up_interface(&manager).expect("the disposable interface must be up");
+    let iface = target.name.to_str().unwrap();
     let scope = DnsScope::Interface(InterfaceSelector::Name(target.name.clone()));
+    let before = manager.snapshot(&scope).unwrap();
     let config = DnsConfig::builder(scope.clone())
-        .nameserver(ip("127.0.0.1"))
+        .nameserver(ip("192.0.2.54"))
         .build()
         .unwrap();
-    let lease = match manager.apply(&config) {
-        Ok(lease) => lease,
-        Err(Error::BackendUnavailable(_)) => return,
-        Err(Error::RequiresPrivilege(_)) => return,
-        Err(error) => panic!("unexpected apply error: {error}"),
-    };
+    let lease = manager.apply(&config).unwrap();
+    std::thread::scope(|threads| {
+        for _ in 0..4 {
+            threads.spawn(|| {
+                assert_eq!(
+                    manager.snapshot(&scope).unwrap().nameservers(),
+                    config.nameservers()
+                );
+            });
+        }
+    });
+    let output = std::process::Command::new("nmcli")
+        .args(["-g", "IP4.DNS", "device", "show", iface])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
     assert_eq!(
-        manager.snapshot(&scope).unwrap().nameservers(),
-        &[ip("127.0.0.1")]
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "192.0.2.54"
     );
+    let resource = lease.resources()[0].clone();
     lease.restore().unwrap();
+    assert_eq!(manager.snapshot(&scope).unwrap(), before);
+    if let Some(control) = std::env::var_os("OSDNS_DBUS_TEST_CONTROL") {
+        let stale = manager.apply(&config).unwrap();
+        control_dbus(&control, "restart-service");
+        assert!(stale.update(&config).is_err());
+        assert_eq!(manager.snapshot(&scope).unwrap(), before);
+        stale.abandon().unwrap();
+    }
+    assert_dbus_watch(&manager, &resource, &scope, |server| {
+        let status = std::process::Command::new("nmcli")
+            .args(["device", "modify", iface, "ipv4.dns", server])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn assert_dbus_watch(
+    manager: &osdns::DnsManager,
+    resource: &osdns::ResourceId,
+    scope: &DnsScope,
+    change: impl Fn(&str),
+) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let watch = manager
+        .watch(std::sync::Arc::new(move |event| {
+            let _ = sender.send(event.clone());
+        }))
+        .unwrap();
+    let changed = osdns::DnsEvent::ResourceChanged {
+        resource: resource.clone(),
+    };
+    let wait = || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if receiver
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap()
+                == changed
+            {
+                break;
+            }
+        }
+    };
+    change("192.0.2.55");
+    wait();
+    assert_eq!(
+        manager.snapshot(scope).unwrap().nameservers(),
+        &[ip("192.0.2.55")]
+    );
+    assert!(watch.is_active());
+    if let Some(control) = std::env::var_os("OSDNS_DBUS_TEST_CONTROL") {
+        for (action, server) in [
+            ("restart-service", "192.0.2.56"),
+            ("restart-bus", "192.0.2.57"),
+        ] {
+            control_dbus(&control, action);
+            wait();
+            change(server);
+            wait();
+            assert_eq!(
+                manager.snapshot(scope).unwrap().nameservers(),
+                &[ip(server)]
+            );
+            assert!(watch.is_active());
+        }
+        control_dbus(&control, "stop-bus");
+        assert!(manager.snapshot(scope).is_err());
+    }
+    let stopped = std::time::Instant::now();
+    watch.stop();
+    assert!(stopped.elapsed() < Duration::from_secs(2));
+    while receiver.try_recv().is_ok() {}
+    assert_eq!(
+        receiver.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn control_dbus(control: &std::ffi::OsStr, action: &str) {
+    let status = std::process::Command::new("bash")
+        .args([control, action.as_ref()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "{action}: {status}");
 }
 
 #[test]

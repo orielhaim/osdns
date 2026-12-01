@@ -2,13 +2,12 @@ use std::fs::File;
 use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 
 use serde::{Deserialize, Serialize};
-use zbus::MatchRule;
-use zbus::blocking::Connection;
-use zbus::proxy;
+use zbus::fdo::PropertiesProxy;
+use zbus::names::OwnedUniqueName;
+use zbus::proxy::CacheProperties;
+use zbus::{Connection, OwnedObjectPath, block_on, proxy};
 
 use crate::capability::{BackendKind, Capabilities};
 use crate::config::{DnsConfig, DnsScope};
@@ -16,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::interface::InterfaceInfo;
 use crate::normalize::NormalizedConfig;
 use crate::ownership::ResourceId;
-use crate::platform::linux;
+use crate::platform::linux::{self, bus};
 use crate::platform::text_config::{
     resolved_dns_from_plan, resolved_dns_to_nameservers, resolved_domains_from_plan,
     resolved_domains_to_public,
@@ -24,7 +23,7 @@ use crate::platform::text_config::{
 use crate::platform::{
     Backend, IdentityData, PlatformSnapshot, ResourceIdentity, ResourceStatus, SnapshotData,
 };
-use crate::watch::{DnsEvent, WatchCallback, WatchHandle};
+use crate::watch::{WatchCallback, WatchHandle};
 
 const RESOLVED_SERVICE: &str = "org.freedesktop.resolve1";
 const RESOLVED_PATH: &str = "/org/freedesktop/resolve1";
@@ -35,12 +34,12 @@ const RESOLVED_PATH: &str = "/org/freedesktop/resolve1";
     default_path = "/org/freedesktop/resolve1"
 )]
 trait Resolve1Manager {
-    fn get_link(&self, ifindex: i32) -> zbus::Result<zbus::zvariant::OwnedObjectPath>;
+    fn get_link(&self, ifindex: i32) -> zbus::Result<OwnedObjectPath>;
 
     #[zbus(name = "SetLinkDNS")]
-    fn set_link_dns(&self, ifindex: i32, addresses: Vec<(i32, Vec<u8>)>) -> zbus::Result<()>;
+    fn set_link_dns(&self, ifindex: i32, addresses: &[(i32, Vec<u8>)]) -> zbus::Result<()>;
 
-    fn set_link_domains(&self, ifindex: i32, domains: Vec<(String, bool)>) -> zbus::Result<()>;
+    fn set_link_domains(&self, ifindex: i32, domains: &[(String, bool)]) -> zbus::Result<()>;
 
     fn set_link_default_route(&self, ifindex: i32, enabled: bool) -> zbus::Result<()>;
 
@@ -50,20 +49,7 @@ trait Resolve1Manager {
     fn resolv_conf_mode(&self) -> zbus::Result<String>;
 }
 
-#[proxy(
-    interface = "org.freedesktop.resolve1.Link",
-    default_service = "org.freedesktop.resolve1"
-)]
-trait Resolve1Link {
-    #[zbus(property, name = "DNS")]
-    fn dns(&self) -> zbus::Result<Vec<(i32, Vec<u8>)>>;
-
-    #[zbus(property)]
-    fn domains(&self) -> zbus::Result<Vec<(String, bool)>>;
-
-    #[zbus(property)]
-    fn default_route(&self) -> zbus::Result<bool>;
-}
+const LINK_INTERFACE: &str = "org.freedesktop.resolve1.Link";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ResolvedSnapshot {
@@ -115,7 +101,7 @@ impl ResolvedSnapshot {
 }
 
 pub(crate) struct SystemdResolved {
-    conn: linux::BusConnection,
+    bus: bus::SystemBus,
     caps: Capabilities,
     mode: Option<String>,
 }
@@ -263,83 +249,115 @@ impl SystemdResolved {
     }
 
     pub(crate) fn connect() -> Result<Self> {
-        let conn = Connection::system().map_err(|e| {
-            Error::BackendUnavailable(format!("cannot connect to the system D-Bus: {e}"))
-        })?;
-        let manager = Resolve1ManagerProxyBlocking::builder(&conn)
-            .build()
+        block_on(async {
+            Self::from_connection(bus::connect().await.map_err(bus::unavailable)?).await
+        })
+    }
+
+    pub(super) async fn from_connection(conn: Connection) -> Result<Self> {
+        let owner = bus::owner(&conn, RESOLVED_SERVICE)
+            .await
             .map_err(dbus_error)?;
-        let mode = manager.resolv_conf_mode().ok();
+        let mode = match Self::manager(&conn, &owner).await?.resolv_conf_mode().await {
+            Ok(mode) => Some(mode),
+            Err(zbus::Error::FDO(error))
+                if matches!(*error, zbus::fdo::Error::UnknownProperty(_)) =>
+            {
+                None
+            }
+            Err(error) => return Err(dbus_error(error)),
+        };
         Ok(Self {
             caps: capabilities(),
-            conn: linux::BusConnection::new(conn),
+            bus: bus::SystemBus::new(conn),
             mode,
         })
     }
 
-    pub(crate) fn mode_hint(&self) -> Option<String> {
-        self.mode.clone()
+    pub(crate) fn mode_hint(&self) -> Option<&str> {
+        self.mode.as_deref()
     }
 
-    fn manager(&self) -> Result<Resolve1ManagerProxyBlocking<'_>> {
-        Resolve1ManagerProxyBlocking::builder(&self.conn.get().map_err(dbus_error)?)
+    async fn manager<'a>(
+        conn: &Connection,
+        owner: &'a OwnedUniqueName,
+    ) -> Result<Resolve1ManagerProxy<'a>> {
+        Resolve1ManagerProxy::builder(conn)
+            .destination(&**owner)
+            .cache_properties(CacheProperties::No)
             .build()
+            .await
             .map_err(dbus_error)
     }
 
-    fn snapshot_of(&self, resource: &ResourceId, ifindex: u32) -> Result<ResolvedSnapshot> {
-        let link = self
-            .manager()?
-            .get_link(ifindex as i32)
-            .map_err(|e| dbus_resource_error(resource, e))?;
-        let link = Resolve1LinkProxyBlocking::builder(&self.conn.get().map_err(dbus_error)?)
-            .path(link)
-            .map_err(dbus_error)?
+    async fn snapshot_of(
+        manager: &Resolve1ManagerProxy<'_>,
+        resource: &ResourceId,
+        ifindex: i32,
+    ) -> Result<ResolvedSnapshot> {
+        let path = manager
+            .get_link(ifindex)
+            .await
+            .map_err(|error| dbus_resource_error(resource, error))?;
+        let proxy = PropertiesProxy::builder(manager.inner().connection())
+            .destination(manager.inner().destination())
+            .path(path)
             .build()
+            .await
             .map_err(dbus_error)?;
-        let dns = link
-            .dns()
-            .map_err(|error| dbus_resource_error(resource, error))?;
-        let domains = link
-            .domains()
-            .map_err(|error| dbus_resource_error(resource, error))?;
-        let default_route = link
-            .default_route()
-            .map_err(|error| dbus_resource_error(resource, error))?;
+        let mut fields = proxy
+            .get_all(LINK_INTERFACE.try_into().expect("valid interface"))
+            .await
+            .map_err(|error| dbus_resource_error(resource, error.into()))?;
+        let missing = || dbus_resource_error(resource, zbus::Error::MissingField);
+        let map_error = |error| dbus_resource_error(resource, error);
         Ok(ResolvedSnapshot {
-            dns,
-            domains,
-            default_route,
+            dns: fields
+                .remove("DNS")
+                .ok_or_else(missing)?
+                .try_into()
+                .map_err(map_error)?,
+            domains: fields
+                .remove("Domains")
+                .ok_or_else(missing)?
+                .try_into()
+                .map_err(map_error)?,
+            default_route: fields
+                .remove("DefaultRoute")
+                .ok_or_else(missing)?
+                .try_into()
+                .map_err(map_error)?,
         })
     }
 
-    /// Three D-Bus calls; a later failure may leave earlier ones applied.
-    /// The error means indeterminate state per the backend apply contract;
-    /// the engine reads back and rolls back under guard on every apply error.
-    fn apply_snapshot(
-        &self,
+    async fn apply_snapshot(
+        manager: &Resolve1ManagerProxy<'_>,
         resource: &ResourceId,
-        ifindex: u32,
+        ifindex: i32,
         snapshot: &ResolvedSnapshot,
     ) -> Result<()> {
-        let manager = self.manager()?;
+        let map_error = |error| dbus_resource_error(resource, error);
         manager
-            .set_link_dns(ifindex as i32, snapshot.dns.clone())
-            .map_err(|e| dbus_resource_error(resource, e))?;
+            .set_link_dns(ifindex, &snapshot.dns)
+            .await
+            .map_err(map_error)?;
         manager
-            .set_link_domains(ifindex as i32, snapshot.domains.clone())
-            .map_err(|e| dbus_resource_error(resource, e))?;
+            .set_link_domains(ifindex, &snapshot.domains)
+            .await
+            .map_err(map_error)?;
         manager
-            .set_link_default_route(ifindex as i32, snapshot.default_route)
-            .map_err(|e| dbus_resource_error(resource, e))?;
-        Ok(())
+            .set_link_default_route(ifindex, snapshot.default_route)
+            .await
+            .map_err(map_error)
     }
 
     fn ifindex_of(resource: &ResourceId) -> Result<u32> {
         let index = resource
             .as_str()
             .strip_prefix("linux:resolved:ifindex:")
-            .and_then(|s| s.parse::<u32>().ok())
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|index| *index > 0)
+            .map(|index| index as u32)
             .ok_or_else(|| {
                 Error::invalid_config(format_args!("resource {resource} is not a resolved link"))
             })?;
@@ -392,6 +410,7 @@ fn dbus_error(error: zbus::Error) -> Error {
 
 fn dbus_resource_error(resource: &ResourceId, error: zbus::Error) -> Error {
     if matches!(&error, zbus::Error::MethodError(name, _, _) if name.as_str() == "org.freedesktop.resolve1.NoSuchLink")
+        || matches!(&error, zbus::Error::FDO(error) if matches!(**error, zbus::fdo::Error::UnknownObject(_)))
     {
         Error::ResourceGone {
             backend: BackendKind::SystemdResolved,
@@ -441,7 +460,7 @@ impl Backend for SystemdResolved {
             )),
             DnsScope::Interface(_) => {
                 let (ifindex, _name) = linux::resolve_interface_selector(scope)?;
-                ResourceId::new(format!("linux:resolved:ifindex:{ifindex}")).map(|id| vec![id])
+                resolved_resource(ifindex).map(|id| vec![id])
             }
         }
     }
@@ -451,7 +470,9 @@ impl Backend for SystemdResolved {
     }
 
     fn identify(&self, resource: &ResourceId) -> Result<ResourceIdentity> {
-        self.conn.verify_namespace(RESOLVED_SERVICE, self.kind())?;
+        let _ = self
+            .bus
+            .verified_connection(RESOLVED_SERVICE, self.kind())?;
         Self::link_identity(resource)
     }
 
@@ -461,7 +482,9 @@ impl Backend for SystemdResolved {
         if let Some(status) = classify_observation_context(&old, &context) {
             return Ok(status);
         }
-        self.conn.verify_namespace(RESOLVED_SERVICE, self.kind())?;
+        let _ = self
+            .bus
+            .verified_connection(RESOLVED_SERVICE, self.kind())?;
         let Some((current, current_file)) = Self::identity_data(&context, old.ifindex)? else {
             return Ok(ResourceStatus::Gone);
         };
@@ -479,26 +502,44 @@ impl Backend for SystemdResolved {
     }
 
     fn capture(&self, resource: &ResourceId) -> Result<PlatformSnapshot> {
-        let ifindex = Self::ifindex_of(resource)?;
-        let snapshot = self.snapshot_of(resource, ifindex)?;
-        to_platform_snapshot(resource, snapshot)
+        let ifindex = Self::ifindex_of(resource)? as i32;
+        block_on(async {
+            let (conn, owner) = self
+                .bus
+                .service(RESOLVED_SERVICE)
+                .await
+                .map_err(dbus_error)?;
+            let manager = Self::manager(&conn, &owner).await?;
+            to_platform_snapshot(
+                resource,
+                Self::snapshot_of(&manager, resource, ifindex).await?,
+            )
+        })
     }
 
     fn apply(&self, resource: &ResourceId, plan: &NormalizedConfig) -> Result<()> {
-        let ifindex = Self::ifindex_of(resource)?;
-        // Preserve the current default-route flag when the plan leaves it
-        // unspecified (`None`); only an explicit `Some(_)` may change it.
-        let current = self.snapshot_of(resource, ifindex)?;
-        let merged = ResolvedSnapshot::merged_from_plan(&current, plan);
-        self.apply_snapshot(resource, ifindex, &merged)?;
-        Ok(())
+        let ifindex = Self::ifindex_of(resource)? as i32;
+        let (conn, owner) = self
+            .bus
+            .verified_connection(RESOLVED_SERVICE, self.kind())?;
+        block_on(async {
+            let manager = Self::manager(&conn, &owner).await?;
+            let current = Self::snapshot_of(&manager, resource, ifindex).await?;
+            let merged = ResolvedSnapshot::merged_from_plan(&current, plan);
+            Self::apply_snapshot(&manager, resource, ifindex, &merged).await
+        })
     }
 
     fn restore(&self, resource: &ResourceId, snapshot: &PlatformSnapshot) -> Result<()> {
-        let ifindex = Self::ifindex_of(resource)?;
-        let captured: ResolvedSnapshot = from_platform_snapshot(snapshot)?;
-        self.apply_snapshot(resource, ifindex, &captured)?;
-        Ok(())
+        let ifindex = Self::ifindex_of(resource)? as i32;
+        let captured = from_platform_snapshot(snapshot)?;
+        let (conn, owner) = self
+            .bus
+            .verified_connection(RESOLVED_SERVICE, self.kind())?;
+        block_on(async {
+            let manager = Self::manager(&conn, &owner).await?;
+            Self::apply_snapshot(&manager, resource, ifindex, &captured).await
+        })
     }
 
     fn equivalent(&self, a: &PlatformSnapshot, b: &PlatformSnapshot) -> bool {
@@ -534,70 +575,75 @@ impl Backend for SystemdResolved {
     }
 
     fn flush_cache(&self) -> Result<()> {
-        self.manager()?.flush_caches().map_err(dbus_error)
+        block_on(async {
+            let (conn, owner) = self
+                .bus
+                .service(RESOLVED_SERVICE)
+                .await
+                .map_err(dbus_error)?;
+            Self::manager(&conn, &owner)
+                .await?
+                .flush_caches()
+                .await
+                .map_err(dbus_error)
+        })
     }
 
     fn start_watch(&self, callback: WatchCallback) -> Result<WatchHandle> {
-        let conn = Connection::system().map_err(dbus_error)?;
-        let rule = MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .sender(RESOLVED_SERVICE)
-            .expect("valid service name")
-            .interface("org.freedesktop.DBus.Properties")
-            .expect("valid interface")
-            .path_namespace(RESOLVED_PATH)
-            .expect("valid path")
-            .build();
-        let iterator = linux::watch_signals(&conn, rule, RESOLVED_SERVICE).map_err(dbus_error)?;
-        let flag = Arc::new(AtomicBool::new(false));
-        let watch_flag = flag.clone();
-        let thread_conn = conn.clone();
-        let worker = thread::Builder::new()
-            .name("osdns-resolved-watch".to_string())
-            .spawn(move || {
-                let _lifetime = crate::watch::WatchWorker(Arc::clone(&watch_flag));
-                for message in iterator {
-                    if watch_flag.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let Ok(message) = message else { break };
-                    if message
-                        .header()
-                        .member()
-                        .is_some_and(|member| member.as_str() == "NameOwnerChanged")
+        bus::watch(
+            self.kind(),
+            RESOLVED_SERVICE,
+            RESOLVED_PATH,
+            || {
+                linux::interface_names()?
+                    .iter()
+                    .filter_map(|name| linux::ifindex_for_name(name).ok())
+                    .map(resolved_resource)
+                    .collect()
+            },
+            async |_, _, message| {
+                let Some(signal) = zbus::fdo::PropertiesChanged::from_message(message) else {
+                    return Ok(None);
+                };
+                let header = signal.message().header();
+                if header
+                    .path()
+                    .is_some_and(|path| path.as_str() == RESOLVED_PATH)
+                {
+                    let args = signal.args().map_err(dbus_error)?;
+                    if ["DNS", "DNSEx", "Domains", "DefaultRoute"]
+                        .iter()
+                        .any(|name| {
+                            args.changed_properties().contains_key(*name)
+                                || args
+                                    .invalidated_properties()
+                                    .iter()
+                                    .any(|property| property == name)
+                        })
                     {
-                        break;
+                        return Ok(Some(bus::Change::Resync));
                     }
-                    let path = match message.header().path() {
-                        Some(path) => path.as_str().to_string(),
-                        None => continue,
-                    };
-                    let Some(index) = path
-                        .strip_prefix("/org/freedesktop/resolve1/link/_")
-                        .and_then(|suffix| suffix.parse::<u32>().ok())
-                    else {
-                        continue;
-                    };
-                    let Ok(resource) = ResourceId::new(format!("linux:resolved:ifindex:{index}"))
-                    else {
-                        continue;
-                    };
-                    callback(&DnsEvent::ResourceChanged { resource });
                 }
-                let _ = thread_conn.close();
-            })
-            .map_err(|e| Error::Platform {
-                backend: BackendKind::SystemdResolved,
-                message: format!("cannot spawn watch thread: {e}"),
-            })?;
-        let cancel_flag = flag.clone();
-        let cancel_conn = conn;
-        Ok(WatchHandle::new(flag, move || {
-            cancel_flag.store(true, Ordering::Release);
-            let _ = cancel_conn.close();
-            let _ = worker.join();
-        }))
+                let index = signal
+                    .message()
+                    .header()
+                    .path()
+                    .and_then(|path| {
+                        path.as_str()
+                            .strip_prefix("/org/freedesktop/resolve1/link/_")
+                    })
+                    .and_then(|suffix| suffix.parse().ok());
+                index
+                    .map(|index| resolved_resource(index).map(bus::Change::Resource))
+                    .transpose()
+            },
+            callback,
+        )
     }
+}
+
+fn resolved_resource(index: u32) -> Result<ResourceId> {
+    ResourceId::new(format!("linux:resolved:ifindex:{index}"))
 }
 
 fn to_platform_snapshot(

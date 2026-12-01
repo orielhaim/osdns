@@ -107,19 +107,12 @@ fn resolve1_available() -> bool {
 }
 
 fn zbus_system_service(name: &str) -> bool {
-    use zbus::blocking::Connection;
-    use zbus::blocking::fdo::DBusProxy;
-    use zbus::names::BusName;
-    let Ok(conn) = Connection::system() else {
-        return false;
-    };
-    let Ok(proxy) = DBusProxy::new(&conn) else {
-        return false;
-    };
-    let Ok(bus) = BusName::try_from(name) else {
-        return false;
-    };
-    proxy.name_has_owner(bus).unwrap_or(false)
+    zbus::block_on(async {
+        let conn = zbus::Connection::system().await?;
+        let proxy = zbus::fdo::DBusProxy::new(&conn).await?;
+        Ok::<_, zbus::Error>(proxy.name_has_owner(name.try_into()?).await?)
+    })
+    .unwrap_or(false)
 }
 
 #[test]

@@ -2,7 +2,6 @@
 //! resolv.conf text, resolved/NM DNS field mappings, and NetworkManager
 //! configuration parsing. Pure functions, unit-tested on every platform.
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
@@ -111,9 +110,13 @@ pub(crate) fn resolved_domains_to_public(
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct NmDnsFields {
     pub(crate) ipv4_dns: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ipv4_dns_data: Option<Vec<String>>,
     pub(crate) ipv4_dns_search: Vec<String>,
     pub(crate) ipv4_ignore_auto_dns: bool,
     pub(crate) ipv6_dns: Vec<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ipv6_dns_data: Option<Vec<String>>,
     pub(crate) ipv6_dns_search: Vec<String>,
     pub(crate) ipv6_ignore_auto_dns: bool,
 }
@@ -123,7 +126,7 @@ impl NmDnsFields {
         let mut fields = Self::default();
         for ip in &plan.nameservers {
             match ip {
-                IpAddr::V4(v4) => fields.ipv4_dns.push(u32::from_be_bytes(v4.octets())),
+                IpAddr::V4(v4) => fields.ipv4_dns.push(u32::from_ne_bytes(v4.octets())),
                 IpAddr::V6(v6) => fields.ipv6_dns.push(v6.octets().to_vec()),
             }
         }
@@ -190,66 +193,6 @@ pub(crate) fn parse_nm_search_entries(entries: &[String]) -> (Vec<DnsSuffix>, Ve
         }
     }
     (search, routing)
-}
-
-pub(crate) fn parse_nm_dns_fields(
-    settings: &HashMap<String, HashMap<String, SettingValue>>,
-) -> NmDnsFields {
-    let mut fields = NmDnsFields::default();
-    if let Some(ipv4) = settings.get("ipv4") {
-        fields.ipv4_dns = string_keys(ipv4.get("dns"))
-            .into_iter()
-            .filter_map(|v| v.parse::<u32>().ok())
-            .collect();
-        fields.ipv4_dns_search = string_list(ipv4.get("dns-search"));
-        fields.ipv4_ignore_auto_dns = bool_value(ipv4.get("ignore-auto-dns"));
-    }
-    if let Some(ipv6) = settings.get("ipv6") {
-        fields.ipv6_dns = byte_array_list(ipv6.get("dns"));
-        fields.ipv6_dns_search = string_list(ipv6.get("dns-search"));
-        fields.ipv6_ignore_auto_dns = bool_value(ipv6.get("ignore-auto-dns"));
-    }
-    fields
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum SettingValue {
-    Bool(bool),
-    Int(i32),
-    Uint(u32),
-    Str(String),
-    StrList(Vec<String>),
-    UintList(Vec<u32>),
-    ByteArrayList(Vec<Vec<u8>>),
-    Other,
-}
-
-fn string_keys(value: Option<&SettingValue>) -> Vec<String> {
-    match value {
-        Some(SettingValue::UintList(items)) => items.iter().map(|v| v.to_string()).collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn string_list(value: Option<&SettingValue>) -> Vec<String> {
-    match value {
-        Some(SettingValue::StrList(items)) => items.clone(),
-        _ => Vec::new(),
-    }
-}
-
-fn bool_value(value: Option<&SettingValue>) -> bool {
-    match value {
-        Some(SettingValue::Bool(b)) => *b,
-        _ => false,
-    }
-}
-
-fn byte_array_list(value: Option<&SettingValue>) -> Vec<Vec<u8>> {
-    match value {
-        Some(SettingValue::ByteArrayList(items)) => items.clone(),
-        _ => Vec::new(),
-    }
 }
 
 #[cfg(test)]
@@ -440,40 +383,5 @@ mod tests {
         assert!(routing.contains(&DnsSuffix::root()));
         assert!(routing.contains(&DnsSuffix::parse("internal.example").unwrap()));
         assert!(!routing.contains(&DnsSuffix::parse("corp.example").unwrap()));
-    }
-
-    #[test]
-    fn nm_fields_exclude_unmanaged_priority() {
-        let mut ipv4 = HashMap::new();
-        ipv4.insert(
-            "dns".to_string(),
-            SettingValue::UintList(vec![u32::from_be_bytes([1, 2, 3, 4])]),
-        );
-        ipv4.insert(
-            "dns-search".to_string(),
-            SettingValue::StrList(vec!["a.example".to_string()]),
-        );
-        ipv4.insert("ignore-auto-dns".to_string(), SettingValue::Bool(true));
-        ipv4.insert("dns-priority".to_string(), SettingValue::Int(-5));
-        let mut ipv6 = HashMap::new();
-        ipv6.insert(
-            "dns".to_string(),
-            SettingValue::ByteArrayList(vec![vec![0u8; 16]]),
-        );
-        let mut settings = HashMap::new();
-        settings.insert("ipv4".to_string(), ipv4);
-        settings.insert("ipv6".to_string(), ipv6);
-
-        let fields = parse_nm_dns_fields(&settings);
-        settings
-            .get_mut("ipv4")
-            .unwrap()
-            .insert("dns-priority".to_string(), SettingValue::Int(200));
-        assert_eq!(fields, parse_nm_dns_fields(&settings));
-        assert_eq!(fields.ipv4_dns, vec![u32::from_be_bytes([1, 2, 3, 4])]);
-        assert_eq!(fields.ipv4_dns_search, vec!["a.example"]);
-        assert!(fields.ipv4_ignore_auto_dns);
-        assert_eq!(fields.ipv6_dns, vec![vec![0u8; 16]]);
-        assert!(fields.ipv6_dns_search.is_empty());
     }
 }

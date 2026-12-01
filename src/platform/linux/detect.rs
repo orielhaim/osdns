@@ -62,16 +62,25 @@ fn unavailable(component: &str) -> Error {
 
 pub(crate) fn select(owner: &str) -> Result<Arc<dyn crate::platform::Backend>> {
     let file_owner = resolv_conf_owner();
-    let resolved = SystemdResolved::connect().ok();
-    let resolved_mode = resolved.as_ref().and_then(|backend| backend.mode_hint());
-    let resolved_owns = resolved.is_some()
-        && (resolved_mode.as_deref() == Some("stub")
-            || file_owner == ResolvConfOwner::SystemdResolved);
-    if resolved_owns && let Some(backend) = resolved {
+    let (resolved, network_manager) = zbus::block_on(async {
+        let Ok(conn) = super::bus::connect().await else {
+            return (None, None);
+        };
+        let resolved = SystemdResolved::from_connection(conn.clone()).await.ok();
+        if resolved.as_ref().is_some_and(|backend| {
+            backend.mode_hint() == Some("stub") || file_owner == ResolvConfOwner::SystemdResolved
+        }) {
+            return (resolved, None);
+        }
+        let network_manager = NetworkManager::from_connection(conn).await.ok();
+        (resolved, network_manager)
+    });
+    if resolved.as_ref().is_some_and(|backend| {
+        backend.mode_hint() == Some("stub") || file_owner == ResolvConfOwner::SystemdResolved
+    }) && let Some(backend) = resolved
+    {
         return Ok(Arc::new(backend));
     }
-
-    let network_manager = NetworkManager::connect().ok();
     let (nm_mode, nm_rc_manager) = network_manager
         .as_ref()
         .map(NetworkManager::dns_configuration)

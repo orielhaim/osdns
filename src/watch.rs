@@ -90,8 +90,8 @@ impl WatchHandle {
         }
     }
 
-    /// Whether native observation and callback delivery remain operational.
-    /// Worker termination deactivates this state while the handle remains owned.
+    /// Whether the watch is still running. A watch that reconnects can remain
+    /// active during an interruption. Worker termination deactivates the handle.
     pub fn is_active(&self) -> bool {
         !self.flag.load(Ordering::Acquire)
             && !self
