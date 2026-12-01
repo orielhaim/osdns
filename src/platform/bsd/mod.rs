@@ -2,11 +2,12 @@ pub(crate) mod direct;
 pub(crate) mod watch;
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::ffi::OsString;
 use std::sync::Arc;
 
 use nix::ifaddrs::getifaddrs;
-use nix::net::if_::InterfaceFlags;
+use nix::net::if_::{InterfaceFlags, if_nametoindex};
 
 use crate::error::{Error, Result};
 use crate::interface::InterfaceInfo;
@@ -22,12 +23,13 @@ pub(crate) fn resource_prefix() -> &'static str {
 pub(crate) fn list_interfaces() -> Result<Vec<InterfaceInfo>> {
     let mut interfaces = BTreeMap::<String, (u32, InterfaceFlags)>::new();
     for address in getifaddrs().map_err(std::io::Error::from)? {
-        let index = nix::net::if_::if_nametoindex(address.interface_name.as_str())
-            .map_err(std::io::Error::from)?;
-        interfaces
-            .entry(address.interface_name)
-            .and_modify(|(_, flags)| *flags |= address.flags)
-            .or_insert((index, address.flags));
+        match interfaces.entry(address.interface_name) {
+            Entry::Occupied(mut entry) => entry.get_mut().1 |= address.flags,
+            Entry::Vacant(entry) => {
+                let index = if_nametoindex(entry.key().as_str()).map_err(std::io::Error::from)?;
+                entry.insert((index, address.flags));
+            }
+        }
     }
     Ok(interfaces
         .into_iter()
@@ -57,19 +59,19 @@ pub(crate) fn validate_resolver_limits(plan: &NormalizedConfig) -> Result<()> {
             "the BSD libc resolver accepts at most {MAX_NAMESERVERS} nameservers"
         )));
     }
-    let search = plan
+    let (domains, characters) = plan
         .search_domains
         .iter()
         .filter(|domain| !domain.is_root())
-        .map(|domain| domain.to_string())
-        .collect::<Vec<_>>();
-    if search.len() > MAX_SEARCH_DOMAINS {
+        .fold((0usize, 0usize), |(count, length), domain| {
+            (count + 1, length + domain.as_str().len())
+        });
+    if domains > MAX_SEARCH_DOMAINS {
         return Err(Error::invalid_config(format_args!(
             "the BSD libc resolver accepts at most {MAX_SEARCH_DOMAINS} search domains"
         )));
     }
-    let characters = search.iter().map(String::len).sum::<usize>() + search.len().saturating_sub(1);
-    if characters > MAX_SEARCH_CHARACTERS {
+    if characters + domains.saturating_sub(1) > MAX_SEARCH_CHARACTERS {
         return Err(Error::invalid_config(format_args!(
             "the BSD libc resolver accepts at most {MAX_SEARCH_CHARACTERS} search-list characters"
         )));

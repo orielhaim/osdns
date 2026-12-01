@@ -1,16 +1,20 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use notify::Watcher;
+use notify::event::ModifyKind;
+use notify::{
+    Config, EventKind, EventKindMask, PathOp, RecommendedWatcher, RecursiveMode, WatchPathConfig,
+    Watcher,
+};
 use parking_lot::Mutex;
 
 use crate::capability::BackendKind;
 use crate::error::{Error, Result};
 use crate::ownership::ResourceId;
 use crate::platform::unix::ResourceMapper;
-use crate::watch::{DnsEvent, WatchCallback, WatchHandle};
+use crate::watch::{DnsEvent, WatchCallback, WatchHandle, WatchWorker};
 
 pub(crate) fn watch_directories(
     kind: BackendKind,
@@ -19,132 +23,111 @@ pub(crate) fn watch_directories(
     mapper: ResourceMapper,
     callback: WatchCallback,
 ) -> Result<WatchHandle> {
-    if paths.is_empty() {
-        return Err(Error::platform(
-            kind,
-            "cannot create a watcher without a path",
-        ));
-    }
-    let mut canonical = Vec::new();
+    let mut roots = Vec::new();
     for path in paths {
         match path.canonicalize() {
-            Ok(path) => canonical.push(path),
+            Ok(path) => roots.push(path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
-    if canonical.is_empty() {
+    roots.sort_unstable();
+    roots.dedup();
+    if roots.is_empty() {
         return Err(Error::platform(
             kind,
             "cannot create a watcher without an existing path",
         ));
     }
-    let known = Arc::new(Mutex::new(
-        initial_resources.iter().cloned().collect::<HashSet<_>>(),
-    ));
-    for resource in scan(&canonical, &mapper)? {
-        known.lock().insert(resource);
+
+    let mut known: HashSet<_> = initial_resources.into_iter().collect();
+    for root in &roots {
+        if root.is_file() {
+            known.extend(mapper(root));
+        } else {
+            known.extend(scan_directory(root, &mapper)?);
+        }
     }
+    let config = WatchPathConfig::new(RecursiveMode::NonRecursive);
+    let operations = roots
+        .iter()
+        .enumerate()
+        .map(|(index, root)| {
+            PathOp::Watch(root.clone(), config.clone().with_user_data(index as u64))
+        })
+        .collect();
+
     let flag = Arc::new(AtomicBool::new(false));
-    let handler_flag = flag.clone();
-    let handler_known = known.clone();
-    let handler_mapper = mapper.clone();
-    let handler_paths = canonical.clone();
-    let handler_callback = callback;
+    let handler_flag = Arc::clone(&flag);
     let delivery = Arc::new(Mutex::new(()));
     let handler_delivery = Arc::clone(&delivery);
-    let handler_lifetime = crate::watch::WatchWorker(Arc::clone(&flag));
-    let mut watcher = notify::recommended_watcher(
-        move |event: std::result::Result<notify::Event, notify::Error>| {
-            let _lifetime = &handler_lifetime;
+    let lifetime = WatchWorker(Arc::clone(&flag));
+    let mut watcher = RecommendedWatcher::new(
+        move |result: notify::Result<notify::Event>| {
+            let _lifetime = &lifetime;
             let _delivery = handler_delivery.lock();
             if handler_flag.load(Ordering::Acquire) {
                 return;
             }
-            match event {
-                Ok(event) => {
-                    if event.need_rescan()
-                        || (event.paths.iter().any(|path| handler_paths.contains(path))
-                            && matches!(
-                                event.kind,
-                                notify::EventKind::Remove(_)
-                                    | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
-                            ))
-                    {
+            let Ok(event) = result else {
+                handler_flag.store(true, Ordering::Release);
+                for resource in &known {
+                    callback(&DnsEvent::ResourceChanged {
+                        resource: resource.clone(),
+                    });
+                }
+                return;
+            };
+            if event.need_rescan() {
+                handler_flag.store(true, Ordering::Release);
+                return;
+            }
+            let Some(root) = event
+                .user_data()
+                .and_then(|index| roots.get(index as usize))
+            else {
+                handler_flag.store(true, Ordering::Release);
+                return;
+            };
+            let removed = event.kind.is_remove();
+            if (removed || matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))))
+                && event.paths.contains(root)
+            {
+                handler_flag.store(true, Ordering::Release);
+                return;
+            }
+            for path in event.paths {
+                if &path == root && path.is_dir() {
+                    let Ok(resources) = scan_directory(root, &mapper) else {
                         handler_flag.store(true, Ordering::Release);
                         return;
+                    };
+                    for resource in resources {
+                        known.insert(resource.clone());
+                        callback(&DnsEvent::ResourceChanged { resource });
                     }
-                    for path in event.paths {
-                        if handler_paths.contains(&path) {
-                            if path.is_dir() {
-                                let resources = match scan_directory(&path, &handler_mapper) {
-                                    Ok(resources) => resources,
-                                    Err(_) => {
-                                        handler_flag.store(true, Ordering::Release);
-                                        return;
-                                    }
-                                };
-                                for resource in resources {
-                                    handler_known.lock().insert(resource.clone());
-                                    handler_callback(&DnsEvent::ResourceChanged { resource });
-                                }
-                            } else if let Some(resource) = handler_mapper(&path) {
-                                handler_known.lock().insert(resource.clone());
-                                let event =
-                                    if matches!(event.kind, notify::event::EventKind::Remove(_)) {
-                                        DnsEvent::ResourceRemoved { resource }
-                                    } else {
-                                        DnsEvent::ResourceChanged { resource }
-                                    };
-                                handler_callback(&event);
-                            }
-                            continue;
-                        }
-                        let Some(parent) = path.parent() else {
-                            continue;
-                        };
-                        if !handler_paths
-                            .iter()
-                            .any(|watched| watched == parent && watched.is_dir())
-                        {
-                            continue;
-                        }
-                        let Some(resource) = handler_mapper(&path) else {
-                            continue;
-                        };
-                        handler_known.lock().insert(resource.clone());
-                        let event = if matches!(event.kind, notify::event::EventKind::Remove(_)) {
-                            DnsEvent::ResourceRemoved { resource }
-                        } else {
-                            DnsEvent::ResourceChanged { resource }
-                        };
-                        handler_callback(&event);
-                    }
-                }
-                Err(_) => {
-                    handler_flag.store(true, Ordering::Release);
-                    for resource in handler_known.lock().iter() {
-                        handler_callback(&DnsEvent::ResourceChanged {
-                            resource: resource.clone(),
-                        });
-                    }
+                } else if let Some(resource) = mapper(&path) {
+                    known.insert(resource.clone());
+                    let event = if removed {
+                        DnsEvent::ResourceRemoved { resource }
+                    } else {
+                        DnsEvent::ResourceChanged { resource }
+                    };
+                    callback(&event);
                 }
             }
         },
+        Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE),
     )
     .map_err(|error| {
         Error::platform(kind, format_args!("cannot create notify watcher: {error}"))
     })?;
-    for path in &canonical {
-        watcher
-            .watch(path, notify::RecursiveMode::NonRecursive)
-            .map_err(|error| {
-                Error::platform(
-                    kind,
-                    format_args!("cannot watch {}: {error}", path.display()),
-                )
-            })?;
-    }
+    watcher.update_paths(operations).map_err(|error| {
+        Error::platform(
+            kind,
+            format_args!("cannot register notify watches: {error}"),
+        )
+    })?;
     Ok(WatchHandle::new(flag, move || {
         drop(watcher);
         // notify's kqueue worker is detached; drain its in-flight callback.
@@ -152,26 +135,10 @@ pub(crate) fn watch_directories(
     }))
 }
 
-fn scan(paths: &[PathBuf], mapper: &ResourceMapper) -> Result<HashSet<ResourceId>> {
-    let mut resources = HashSet::new();
-    for path in paths {
-        if path.is_file() {
-            if let Some(resource) = mapper(path) {
-                resources.insert(resource);
-            }
-            continue;
-        }
-        resources.extend(scan_directory(path, mapper)?);
-    }
-    Ok(resources)
-}
-
-fn scan_directory(path: &PathBuf, mapper: &ResourceMapper) -> Result<HashSet<ResourceId>> {
+fn scan_directory(path: &Path, mapper: &ResourceMapper) -> Result<HashSet<ResourceId>> {
     let mut resources = HashSet::new();
     for entry in std::fs::read_dir(path)? {
-        if let Some(resource) = mapper(&entry?.path()) {
-            resources.insert(resource);
-        }
+        resources.extend(mapper(&entry?.path()));
     }
     Ok(resources)
 }

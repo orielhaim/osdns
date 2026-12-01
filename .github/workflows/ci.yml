@@ -40,7 +40,9 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Validate lockfile
-        run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
+        run: |
+          cargo tree --locked --depth 0 > /dev/null
+          cargo tree --locked --depth 0 --manifest-path fuzz/Cargo.toml > /dev/null
 
       - name: Windows bindings drift
         run: |
@@ -175,7 +177,9 @@ jobs:
 
       - name: Cross-check / Linux -> FreeBSD x86_64
         if: ${{ runner.os == 'Linux' }}
-        run: cargo check --locked --target x86_64-unknown-freebsd --all-features
+        run: |
+          cargo check --locked --target x86_64-unknown-freebsd --all-features
+          cargo check --locked --target x86_64-unknown-freebsd --all-features --features notify/freebsd_inotify
 
       - name: Cross-check / Linux -> NetBSD x86_64
         if: ${{ runner.os == 'Linux' }}
@@ -467,8 +471,8 @@ jobs:
       - name: Package / publish dry-run
         run: cargo publish --dry-run --locked
 
-      - name: Compile benchmarks
-        run: cargo bench --locked --features test-util --no-run
+      - name: Smoke-test benchmarks
+        run: cargo bench --locked --features test-util --bench engine --bench data_structures -- --test
 
   openresolv:
     name: Openresolv integration

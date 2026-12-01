@@ -252,10 +252,10 @@ impl Inner {
         resource: &ResourceId,
         reconciler: &Reconciler,
     ) -> ReconcileOutcome {
-        let Some(_entry) = self.active.lock().get(resource).cloned() else {
+        if !self.active.lock().contains_key(resource) {
             reconciler.remove(resource);
             return ReconcileOutcome::NoActiveLease;
-        };
+        }
         let token = self.lease_token(resource);
         let _token_guard = token.lock();
         // Re-check after acquiring the token: the lease may have ended while

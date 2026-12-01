@@ -16,7 +16,13 @@ use osdns::{DnsConfig, DnsScope, InterfaceSelector};
 
 fn bench_manager(dir: &std::path::Path) -> osdns::DnsManager {
     let fake = FakeDns::new();
-    manager_for_testing("io.osdns.bench", dir, &fake, Duration::from_secs(30)).unwrap()
+    manager_for_testing(
+        "io.osdns.bench",
+        &dir.join("state"),
+        &fake,
+        Duration::from_secs(30),
+    )
+    .unwrap()
 }
 
 fn config(ns: &str) -> DnsConfig {

@@ -114,7 +114,7 @@ impl WatchHandle {
 
     fn deactivate(&mut self) {
         self.flag.store(true, Ordering::Release);
-        if let Some(cancel) = self.cancel.lock().take() {
+        if let Some(cancel) = self.cancel.get_mut().take() {
             cancel();
         }
     }

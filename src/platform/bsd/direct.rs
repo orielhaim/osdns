@@ -1,12 +1,14 @@
-use std::fs::{File, FileTimes, OpenOptions};
+use std::fs::{File, FileTimes};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt as _, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use atomic_write_file::unix::OpenOptionsExt;
-use nix::sys::stat::fstat;
+use nix::errno::Errno;
+use nix::libc;
+use nix::sys::stat::{SFlag, fstat};
 
 use crate::capability::BackendKind;
 use crate::error::{Error, Result};
@@ -50,23 +52,36 @@ impl DirectPolicy for BsdDirectPolicy {
     }
 
     fn metadata(&self, file: &File) -> Result<DirectFileMetadata> {
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.nlink() != 1 {
+        let stat = fstat(file).map_err(io::Error::from)?;
+        if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFREG || stat.st_nlink != 1 {
             return Err(Error::unsupported(
                 BackendKind::ResolvConfFile,
                 "/etc/resolv.conf must be a single-link regular file",
             ));
         }
-        let stat = fstat(file).map_err(io::Error::from)?;
+        #[cfg(target_os = "freebsd")]
+        let nanoseconds = stat.st_mtime_nsec;
+        #[cfg(target_os = "netbsd")]
+        let nanoseconds = stat.st_mtimensec;
+        let nanoseconds = u32::try_from(nanoseconds)
+            .ok()
+            .filter(|value| *value < 1_000_000_000 && stat.st_mtime >= 0)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid modification time")
+            })?;
+        #[allow(clippy::useless_conversion)]
         Ok(DirectFileMetadata {
-            mode: metadata.permissions().mode(),
+            mode: stat.st_mode.into(),
             owner: Some(FileOwner {
-                uid: metadata.uid(),
-                gid: metadata.gid(),
+                uid: stat.st_uid,
+                gid: stat.st_gid,
             }),
-            flags: Some(stat.st_flags as u64),
-            links: Some(metadata.nlink()),
-            modified: Some(system_time(metadata.modified()?)?),
+            flags: Some(stat.st_flags.into()),
+            links: Some(stat.st_nlink.into()),
+            modified: Some(FileTime {
+                seconds: stat.st_mtime.into(),
+                nanoseconds,
+            }),
         })
     }
 
@@ -155,15 +170,13 @@ impl DirectPolicy for BsdDirectPolicy {
 }
 
 fn clear_file_flags(file: &File) -> Result<()> {
-    if unsafe { libc::fchflags(file.as_raw_fd(), 0) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    Errno::result(unsafe { libc::fchflags(file.as_raw_fd(), 0) }).map_err(io::Error::from)?;
     Ok(())
 }
 
 impl BsdDirectPolicy {
     fn reject_protected_metadata(&self, path: &Path) -> Result<()> {
-        let file = match OpenOptions::new().read(true).open(path) {
+        let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
@@ -185,8 +198,7 @@ impl BsdDirectPolicy {
                 "refusing to replace /etc/resolv.conf with ACLs or extended attributes",
             ));
         }
-        let metadata = file.metadata()?;
-        if metadata.nlink() != 1 {
+        if stat.st_nlink != 1 {
             return Err(Error::unsupported(
                 BackendKind::ResolvConfFile,
                 "refusing to replace a multiply-linked /etc/resolv.conf",
@@ -200,30 +212,14 @@ fn has_extended_attributes(file: &File) -> Result<bool> {
     for namespace in [libc::EXTATTR_NAMESPACE_USER, libc::EXTATTR_NAMESPACE_SYSTEM] {
         let size =
             unsafe { libc::extattr_list_fd(file.as_raw_fd(), namespace, std::ptr::null_mut(), 0) };
-        if size > 0 {
-            return Ok(true);
-        }
-        if size < 0 {
-            let error = std::io::Error::last_os_error();
-            if matches!(error.raw_os_error(), Some(code)
-                if code == libc::ENOTSUP || code == libc::EOPNOTSUPP || code == libc::ENOATTR)
-            {
-                continue;
-            }
-            return Err(error.into());
+        match Errno::result(size) {
+            Ok(size) if size > 0 => return Ok(true),
+            Ok(_) => {}
+            Err(error) if [Errno::ENOTSUP, Errno::EOPNOTSUPP, Errno::ENOATTR].contains(&error) => {}
+            Err(error) => return Err(io::Error::from(error).into()),
         }
     }
     Ok(false)
-}
-
-fn system_time(time: SystemTime) -> Result<FileTime> {
-    let duration = time
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    Ok(FileTime {
-        seconds: duration.as_secs() as i64,
-        nanoseconds: duration.subsec_nanos(),
-    })
 }
 
 fn system_time_value(time: &FileTime) -> Result<SystemTime> {

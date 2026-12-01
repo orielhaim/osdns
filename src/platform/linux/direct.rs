@@ -134,7 +134,7 @@ pub(crate) fn new() -> DirectResolvConf {
 }
 
 fn reject_extended_attributes(file: impl std::os::fd::AsFd) -> Result<()> {
-    match rustix::fs::flistxattr(file, &mut [0u8; 0]) {
+    match rustix::fs::flistxattr_query(file) {
         Ok(0) | Err(rustix::io::Errno::NOTSUP) => Ok(()),
         Ok(_) => Err(Error::unsupported(
             crate::BackendKind::ResolvConfFile,

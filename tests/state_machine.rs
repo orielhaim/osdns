@@ -102,6 +102,7 @@ struct Runner {
     fixture: Fixture,
     live: Option<Lease>,
     model: Model,
+    step: usize,
 }
 
 impl Runner {
@@ -374,7 +375,6 @@ impl Runner {
                         applied: Some(plan_state(plan)),
                     });
                     self.live = Some(lease);
-                    self.assert_invariants(step);
                     return;
                 }
                 let injector = FaultInjector::new();
@@ -421,7 +421,6 @@ impl Runner {
                         .unwrap()
                         .update(&plan_config(plan))
                         .unwrap();
-                    self.assert_invariants(step);
                     return;
                 }
                 let injector = FaultInjector::new();
@@ -511,7 +510,6 @@ impl Runner {
                 }
             }
         }
-        self.assert_invariants(step);
     }
 
     fn assert_invariants(&self, step: usize) {
@@ -753,6 +751,7 @@ impl proptest_state_machine::StateMachineTest for LifecycleTest {
         Runner {
             fixture: new_fixture("proptest-fsm"),
             live: None,
+            step: 0,
             model: Model {
                 current: FakeState::Empty,
                 lease: None,
@@ -766,12 +765,13 @@ impl proptest_state_machine::StateMachineTest for LifecycleTest {
         _: &RefState,
         transition: Op,
     ) -> Self::SystemUnderTest {
-        state.run(transition, 0);
+        state.step += 1;
+        state.run(transition, state.step);
         state
     }
 
     fn check_invariants(state: &Self::SystemUnderTest, _: &RefState) {
-        state.assert_invariants(0);
+        state.assert_invariants(state.step);
     }
 }
 

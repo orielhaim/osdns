@@ -8,6 +8,7 @@
 //! stopped from the cancel closures on another thread, never from inside a
 //! callback.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -148,35 +149,30 @@ const RESOLVER_DIR: &str = "/etc/resolver";
 
 /// Maps an FSEvents path to a scoped resolver resource. Only direct children
 /// of `/etc/resolver` map; the file name is the routing domain.
-fn resolver_resource_from_path(path: &std::path::Path) -> Option<ResourceId> {
-    let parent = path.parent()?.to_string_lossy().to_string();
-    if parent != RESOLVER_DIR && parent != "/private/etc/resolver" {
+fn resolver_resource_from_path(path: &Path) -> Option<ResourceId> {
+    if path.parent()? != Path::new(RESOLVER_DIR) {
         return None;
     }
-    let domain = path.file_name()?.to_string_lossy().to_string();
+    let domain = path.file_name()?.to_string_lossy();
     if domain.is_empty() || domain.starts_with('.') {
         return None;
     }
     ResourceId::new(format!("macos:resolver:{domain}")).ok()
 }
 
-/// Watch the canonical parent recursively so directory creation, deletion,
+/// Watch the parent recursively so directory creation, deletion,
 /// and recreation never require rearming from inside an FSEvents callback.
 pub(crate) fn start_resolver_watch(
     flag: Arc<std::sync::atomic::AtomicBool>,
     callback: WatchCallback,
 ) -> Result<Box<dyn FnOnce() + Send>> {
-    use notify::Watcher;
+    use notify::{Config, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 
     let handler_flag = flag.clone();
-    let delivery = Arc::new(Mutex::new(()));
-    let handler_delivery = Arc::clone(&delivery);
     let handler_lifetime = crate::watch::WatchWorker(Arc::clone(&flag));
-    let handler_callback = callback;
-    let mut watcher = notify::recommended_watcher(
-        move |event: std::result::Result<notify::Event, notify::Error>| {
+    let mut watcher = RecommendedWatcher::new(
+        move |event: notify::Result<notify::Event>| {
             let _lifetime = &handler_lifetime;
-            let _delivery = handler_delivery.lock();
             if handler_flag.load(Ordering::Acquire) {
                 return;
             }
@@ -184,91 +180,65 @@ pub(crate) fn start_resolver_watch(
                 handler_flag.store(true, Ordering::Release);
                 return;
             };
-            let directory_changed = event.paths.iter().any(|path| {
-                path == std::path::Path::new("/private/etc/resolver")
-                    || path == std::path::Path::new(RESOLVER_DIR)
-            });
             if event.need_rescan()
-                || (directory_changed
-                    && matches!(
-                        event.kind,
-                        notify::EventKind::Create(_)
-                            | notify::EventKind::Remove(_)
-                            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
-                    ))
+                || (matches!(
+                    event.kind,
+                    EventKind::Create(_)
+                        | EventKind::Remove(_)
+                        | EventKind::Modify(notify::event::ModifyKind::Name(_))
+                ) && event
+                    .paths
+                    .iter()
+                    .any(|path| path == Path::new(RESOLVER_DIR)))
             {
                 handler_flag.store(true, Ordering::Release);
                 return;
             }
+            let removed = event.kind.is_remove();
             for path in event.paths {
                 let Some(resource) = resolver_resource_from_path(&path) else {
                     continue;
                 };
-                let removed = matches!(event.kind, notify::event::EventKind::Remove(_));
                 let event = if removed {
                     DnsEvent::ResourceRemoved { resource }
                 } else {
                     DnsEvent::ResourceChanged { resource }
                 };
-                handler_callback(&event);
+                callback(&event);
             }
         },
+        Config::default().with_event_kinds(EventKindMask::CORE),
     )
     .map_err(|e| Error::Platform {
         backend: crate::capability::BackendKind::MacosSystemConfiguration,
         message: format!("cannot create resolver file watcher: {e}"),
     })?;
 
-    // /etc is a symlink to /private/etc. FSEvents emits canonical paths,
-    // including for deleted files that can no longer be canonicalized.
-    let parent = std::fs::canonicalize("/etc")?;
     watcher
-        .watch(&parent, notify::RecursiveMode::Recursive)
+        .watch(Path::new("/etc"), RecursiveMode::Recursive)
         .map_err(|e| Error::Platform {
             backend: crate::capability::BackendKind::MacosSystemConfiguration,
-            message: format!(
-                "cannot watch {} for resolver changes: {e}",
-                parent.display()
-            ),
+            message: format!("cannot watch /etc for resolver changes: {e}"),
         })?;
 
     Ok(Box::new(move || {
         flag.store(true, Ordering::Release);
         drop(watcher);
-        let _delivery = delivery.lock();
     }))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
 
-    #[test]
-    fn resolver_paths_map_to_resources() {
-        for path in [
-            "/etc/resolver/corp.example",
-            "/private/etc/resolver/corp.example",
-        ] {
-            let resource = resolver_resource_from_path(std::path::Path::new(path)).unwrap();
-            assert_eq!(resource.as_str(), "macos:resolver:corp.example");
-        }
-    }
-
-    #[test]
-    fn non_resolver_paths_do_not_map() {
-        assert!(resolver_resource_from_path(std::path::Path::new("/etc/hosts")).is_none());
-        assert!(
-            resolver_resource_from_path(std::path::Path::new("/etc/resolver/.hidden")).is_none()
-        );
-    }
-
-    #[test]
-    fn nested_and_unrelated_canonical_paths_do_not_map() {
-        for path in [
-            "/private/etc/hosts",
-            "/private/etc/resolver",
-            "/private/etc/resolver/subdir/corp.example",
-        ] {
-            assert!(resolver_resource_from_path(std::path::Path::new(path)).is_none());
-        }
+    #[rstest]
+    #[case("/etc/resolver/corp.example", "macos:resolver:corp.example")]
+    #[case("/etc/hosts")]
+    #[case("/etc/resolver/.hidden")]
+    #[case("/etc/resolver")]
+    #[case("/etc/resolver/subdir/corp.example")]
+    fn resolver_paths_map_to_resources(#[case] path: &str, #[case(opt)] expected: Option<&str>) {
+        let resource = resolver_resource_from_path(Path::new(path));
+        assert_eq!(resource.as_ref().map(ResourceId::as_str), expected);
     }
 }

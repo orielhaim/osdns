@@ -299,14 +299,12 @@ impl Lease {
         }
         // Hold every per-resource token for the whole transaction so
         // reconciliation and concurrent updates cannot interleave with it.
-        let tokens: Vec<std::sync::Arc<parking_lot::Mutex<()>>> = owned_sorted
+        let token_guards: Vec<_> = owned_sorted
             .iter()
-            .map(|resource| self.inner.lease_token(resource))
+            .map(|resource| self.inner.lease_token(resource).lock_arc())
             .collect();
-        let token_guards: Vec<_> = tokens.iter().map(|token| token.lock()).collect();
         let result = self.inner.transact_update(&live, &plan);
         drop(token_guards);
-        drop(tokens);
         *guard = Some(repack(live));
         self.inner.rescan_enforce();
         result
