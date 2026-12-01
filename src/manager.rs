@@ -155,7 +155,7 @@ pub(crate) struct Inner {
     pub(crate) journal: JournalStore,
     pub(crate) conflict_policy: ConflictPolicy,
     pub(crate) hook: Mutex<Option<Arc<dyn FaultHook>>>,
-    pub(crate) suppressions: Arc<SuppressionRegistry>,
+    pub(crate) suppressions: SuppressionRegistry,
     pub(crate) active: Mutex<HashMap<ResourceId, Arc<Mutex<LiveRecord>>>>,
     pub(crate) lease_tokens: Mutex<HashMap<ResourceId, Arc<Mutex<()>>>>,
     #[allow(dead_code)]
@@ -453,6 +453,16 @@ impl Inner {
         points: MutatePoints,
     ) -> std::result::Result<VerifiedMutation, Box<MutationFailure>> {
         let resource = &identity.resource;
+        let state = self.suppressions.resource(resource);
+        let mut suppression = state.lock();
+        let mut rollback = |produced| {
+            let residue =
+                self.rollback_locked(identity, produced, expected_current, &mut suppression);
+            if !points.suppress_events {
+                *suppression = None;
+            }
+            residue
+        };
         match self.backend.apply_bound(identity, expected_current, plan) {
             MutationAttempt::Rejected { error } => Err(Box::new(MutationFailure {
                 error,
@@ -460,23 +470,22 @@ impl Inner {
             })),
             MutationAttempt::Indeterminate { error, produced } => Err(Box::new(MutationFailure {
                 error,
-                residue: self.rollback_proven(identity, produced, expected_current),
+                residue: rollback(produced),
             })),
             MutationAttempt::Performed { produced } => {
-                let fail = |this: &Self, produced: Option<PlatformSnapshot>, error: Error| {
+                let mut fail = |produced: Option<PlatformSnapshot>, error: Error| {
                     Err(Box::new(MutationFailure {
                         error,
-                        residue: this.rollback_proven(identity, produced, expected_current),
+                        residue: rollback(produced),
                     }))
                 };
                 if let Err(error) = self.fire(points.apply) {
-                    return fail(self, produced, error);
+                    return fail(produced, error);
                 }
                 match self.backend.resource_status(identity) {
                     Ok(ResourceStatus::Same) => {}
                     Ok(status) => {
                         return fail(
-                            self,
                             produced,
                             Error::ResourceIdentity {
                                 backend: self.backend.kind(),
@@ -487,16 +496,15 @@ impl Inner {
                             },
                         );
                     }
-                    Err(error) => return fail(self, produced, error),
+                    Err(error) => return fail(produced, error),
                 }
                 match self.backend.readback(resource) {
                     Ok(actual) => {
                         if let Err(error) = self.fire(points.readback) {
-                            return fail(self, produced, error);
+                            return fail(produced, error);
                         }
                         if !self.backend.matches_desired(&actual, plan) {
                             return fail(
-                                self,
                                 produced,
                                 Error::VerificationFailed {
                                     resource: resource.clone(),
@@ -509,7 +517,6 @@ impl Inner {
                             Ok(ResourceStatus::Same) => {}
                             Ok(status) => {
                                 return fail(
-                                    self,
                                     produced,
                                     Error::ResourceIdentity {
                                         backend: self.backend.kind(),
@@ -520,16 +527,15 @@ impl Inner {
                                     },
                                 );
                             }
-                            Err(error) => return fail(self, produced, error),
+                            Err(error) => return fail(produced, error),
                         }
                         if let Err(error) = self.fire(points.verify) {
-                            return fail(self, produced, error);
+                            return fail(produced, error);
                         }
                         match self.backend.ownership_identity() {
                             OwnershipIdentity::Durable => {
                                 let Some(produced) = produced else {
                                     return fail(
-                                        self,
                                         None,
                                         Error::VerificationFailed {
                                             resource: resource.clone(),
@@ -540,7 +546,6 @@ impl Inner {
                                 };
                                 if !self.backend.proves_current(&produced, &actual) {
                                     return fail(
-                                        self,
                                         Some(produced),
                                         Error::ExternalModification {
                                             resource: resource.clone(),
@@ -549,18 +554,14 @@ impl Inner {
                                         },
                                     );
                                 }
-                                if points.suppress_events {
-                                    self.suppressions.record(&produced);
-                                }
+                                *suppression = points.suppress_events.then(|| produced.clone());
                                 Ok(VerifiedMutation {
                                     proof: Some(OwnershipProof::issued(produced)),
                                     observed: actual,
                                 })
                             }
                             OwnershipIdentity::BestEffort => {
-                                if points.suppress_events {
-                                    self.suppressions.record(&actual);
-                                }
+                                *suppression = points.suppress_events.then(|| actual.clone());
                                 Ok(VerifiedMutation {
                                     proof: produced.map(OwnershipProof::issued),
                                     observed: actual,
@@ -568,7 +569,7 @@ impl Inner {
                             }
                         }
                     }
-                    Err(error) => fail(self, produced, error),
+                    Err(error) => fail(produced, error),
                 }
             }
         }
@@ -582,11 +583,23 @@ impl Inner {
         proof: Option<PlatformSnapshot>,
         target: &PlatformSnapshot,
     ) -> MutationResidue {
+        let state = self.suppressions.resource(&identity.resource);
+        self.rollback_locked(identity, proof, target, &mut state.lock())
+    }
+
+    fn rollback_locked(
+        &self,
+        identity: &ResourceIdentity,
+        proof: Option<PlatformSnapshot>,
+        target: &PlatformSnapshot,
+        suppression: &mut Option<PlatformSnapshot>,
+    ) -> MutationResidue {
+        *suppression = None;
         let mut pending = PendingRollback {
             evidence: proof,
             target: target.clone(),
         };
-        match self.compensate(identity, &mut pending, None) {
+        match self.compensate_locked(identity, &mut pending, None, suppression) {
             Ok(restored) => MutationResidue::Restored(restored),
             Err(_) => MutationResidue::Pending(pending),
         }
@@ -597,6 +610,17 @@ impl Inner {
         identity: &ResourceIdentity,
         pending: &mut PendingRollback,
         after_restore: Option<TxPoint>,
+    ) -> Result<Option<PlatformSnapshot>> {
+        let state = self.suppressions.resource(&identity.resource);
+        self.compensate_locked(identity, pending, after_restore, &mut state.lock())
+    }
+
+    fn compensate_locked(
+        &self,
+        identity: &ResourceIdentity,
+        pending: &mut PendingRollback,
+        after_restore: Option<TxPoint>,
+        suppression: &mut Option<PlatformSnapshot>,
     ) -> Result<Option<PlatformSnapshot>> {
         if self.backend.resource_status(identity)? != ResourceStatus::Same {
             return Err(Error::ResourceIdentity {
@@ -633,9 +657,11 @@ impl Inner {
         }
         match self.backend.restore_bound(identity, proof, &pending.target) {
             MutationAttempt::Performed { produced } => {
+                *suppression = None;
                 pending.evidence = produced;
             }
             MutationAttempt::Indeterminate { error, produced } => {
+                *suppression = None;
                 if let Some(produced) = produced {
                     pending.evidence = Some(produced);
                 }
@@ -655,8 +681,7 @@ impl Inner {
                 detail: "compensation failed read-back verification".to_string(),
             });
         }
-        self.suppressions.record(&now);
-        Ok(pending
+        let verified = pending
             .evidence
             .as_ref()
             .filter(|proof| self.backend.owns_current(proof, &now))
@@ -665,7 +690,9 @@ impl Inner {
                 (pending.evidence.is_none()
                     && self.backend.ownership_identity() == OwnershipIdentity::BestEffort)
                     .then_some(now)
-            }))
+            });
+        suppression.clone_from(&verified);
+        Ok(verified)
     }
 
     fn persist_unmutated(&self, records: &[JournalRecord]) -> Result<()> {
@@ -1485,10 +1512,10 @@ impl DnsManager {
     ///
     /// Never assumes uniformity across platforms: check fields such as
     /// `split_dns`, `per_interface_dns`, or `watch` before using the
-    /// corresponding facility. Returns [`Error::BackendUnavailable`] only
-    /// when no backend exists on this host.
+    /// corresponding facility. A backend whose selection assumptions no longer
+    /// hold can return [`Error::BackendUnavailable`].
     pub fn capabilities(&self) -> Result<Capabilities> {
-        Ok(self.inner.backend.capabilities())
+        self.inner.backend.current_capabilities()
     }
 
     /// Lists network interfaces known to the backend.
@@ -1512,7 +1539,10 @@ impl DnsManager {
     /// # Errors
     ///
     /// Returns [`Error::BackendUnavailable`] when the scope cannot be resolved
-    /// on this backend and [`Error::Platform`] when the OS read fails.
+    /// on this backend and [`Error::Platform`] when the OS read fails. NetworkManager
+    /// DNS server settings that include transport, port, or scope information
+    /// return [`Error::Unsupported`] because [`DnsConfig`] only carries IP addresses.
+    /// Transactions still preserve the full native settings for restoration.
     pub fn snapshot(&self, scope: &DnsScope) -> Result<DnsConfig> {
         let resources = self
             .inner
@@ -1664,14 +1694,12 @@ impl DnsManager {
     pub fn watch(&self, callback: WatchCallback) -> Result<WatchHandle> {
         let inner = Arc::clone(&self.inner);
         let verified: WatchCallback = Arc::new(move |event| {
-            if matches!(event, crate::watch::DnsEvent::ResourceChanged { .. })
-                && let Some(ours) = inner.suppressions.snapshot(event.resource())
-                && let Ok(current) = inner.backend.readback(event.resource())
-                && inner.backend.owns_current(&ours, &current)
-            {
-                return;
+            if !inner.suppressions.suppresses(event, |ours| {
+                let current = inner.backend.readback(event.resource()).ok()?;
+                Some(inner.backend.owns_current(ours, &current))
+            }) {
+                callback(event);
             }
-            callback(event);
         });
         let coalescer =
             crate::watch::spawn_coalescer(self.inner.backend.kind(), verified, COALESCE_WINDOW)?;
@@ -1953,7 +1981,7 @@ impl DnsManagerBuilder {
             journal,
             conflict_policy: self.conflict_policy,
             hook: Mutex::new(None),
-            suppressions: Arc::new(SuppressionRegistry::new()),
+            suppressions: SuppressionRegistry::default(),
             active: Mutex::new(HashMap::new()),
             lease_tokens: Mutex::new(HashMap::new()),
             reconciler: Arc::new(Reconciler::default()),
@@ -2045,5 +2073,155 @@ mod windows_lock_dir_tests {
             !text.contains("osdns-test-localappdata-not-real"),
             "lock root followed LOCALAPPDATA: {text}"
         );
+    }
+}
+
+#[cfg(all(test, feature = "test-util"))]
+mod watch_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    struct Pause {
+        point: TxPoint,
+        arrived: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+        fail: bool,
+    }
+
+    impl FaultHook for Pause {
+        fn on_point(&self, point: TxPoint) -> FaultAction {
+            if self.point == point {
+                self.arrived.send(()).unwrap();
+                self.resume
+                    .lock()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+                if self.fail {
+                    return FaultAction::Fail("rollback after write".into());
+                }
+            }
+            FaultAction::Continue
+        }
+    }
+
+    #[test]
+    fn suppression_keeps_its_proof_locked_through_readback() {
+        use crate::testing::{FakeDns, manager_for_testing};
+        use crate::watch::DnsEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDns::new();
+        let manager = manager_for_testing(
+            "watch-readback",
+            &dir.path().join("private"),
+            &fake,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = DnsConfig::builder(DnsScope::Interface(crate::InterfaceSelector::Index(1)))
+            .nameserver("1.1.1.1".parse().unwrap())
+            .build()
+            .unwrap();
+        let lease = manager.apply(&config).unwrap();
+        let resource = &lease.resources()[0];
+        let event = DnsEvent::ResourceChanged {
+            resource: resource.clone(),
+        };
+        let gate = manager.inner.suppressions.resource(resource);
+        assert!(manager.inner.suppressions.suppresses(&event, |proof| {
+            assert!(
+                gate.try_lock().is_none(),
+                "a concurrent write could replace the proof"
+            );
+            let current = manager.inner.backend.readback(resource).unwrap();
+            Some(manager.inner.backend.owns_current(proof, &current))
+        }));
+        lease.restore().unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case(TxPoint::AfterApply, false, false)]
+    #[case(TxPoint::AfterApply, false, true)]
+    #[case(TxPoint::AfterUpdateApply, true, false)]
+    #[case(TxPoint::AfterRestoreRestore, false, false)]
+    fn watch_waits_for_mutation_verification(
+        #[case] point: TxPoint,
+        #[case] external: bool,
+        #[case] fail: bool,
+    ) {
+        use crate::testing::{FakeDns, FakeState, manager_for_testing};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDns::new();
+        let manager = manager_for_testing(
+            "watch-test",
+            &dir.path().join("private"),
+            &fake,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let scope = DnsScope::Interface(crate::InterfaceSelector::Index(1));
+        let config = |address: &str| {
+            DnsConfig::builder(scope.clone())
+                .nameserver(address.parse().unwrap())
+                .build()
+                .unwrap()
+        };
+        let initial = config("1.1.1.1");
+        let update = config("8.8.8.8");
+        let lease = (point != TxPoint::AfterApply).then(|| manager.apply(&initial).unwrap());
+        let (sent, events) = mpsc::channel();
+        let watch = manager
+            .watch(Arc::new(move |event| {
+                let _ = sent.send(event.clone());
+            }))
+            .unwrap();
+        let (arrived, paused) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        *manager.inner.hook.lock() = Some(Arc::new(Pause {
+            point,
+            arrived,
+            resume: Mutex::new(gate),
+            fail,
+        }));
+        std::thread::scope(|scope| {
+            let operation = scope.spawn(|| match point {
+                TxPoint::AfterApply => manager.apply(&initial).map(Some),
+                TxPoint::AfterUpdateApply => {
+                    lease.as_ref().unwrap().update(&update).map(|()| lease)
+                }
+                _ => lease
+                    .unwrap()
+                    .restore()
+                    .map(|()| None)
+                    .map_err(|failure| failure.error),
+            });
+            paused.recv_timeout(Duration::from_secs(2)).unwrap();
+            if external {
+                fake.external_change("fake:interface:1", FakeState::Empty)
+                    .unwrap();
+            }
+            let premature = events.recv_timeout(Duration::from_millis(150));
+            *manager.inner.hook.lock() = None;
+            resume.send(()).unwrap();
+            let result = operation.join().unwrap();
+            assert_eq!(premature, Err(mpsc::RecvTimeoutError::Timeout));
+            if external {
+                assert_eq!(
+                    events
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap()
+                        .resource()
+                        .as_str(),
+                    "fake:interface:1"
+                );
+                assert!(result.is_err());
+            } else {
+                assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
+                assert_eq!(result.is_err(), fail);
+                drop(result);
+            }
+        });
+        watch.stop();
     }
 }

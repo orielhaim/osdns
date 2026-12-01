@@ -215,6 +215,10 @@ pub(crate) trait Backend: Send + Sync {
 
     fn capabilities(&self) -> Capabilities;
 
+    fn current_capabilities(&self) -> Result<Capabilities> {
+        Ok(self.capabilities())
+    }
+
     /// Maps a scope and plan to the concrete resources that would be
     /// mutated. The engine acquires locks over all of them, in sorted order,
     /// before any mutation.

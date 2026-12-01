@@ -21,7 +21,8 @@ use crate::platform::text_config::{
     resolved_domains_to_public,
 };
 use crate::platform::{
-    Backend, IdentityData, PlatformSnapshot, ResourceIdentity, ResourceStatus, SnapshotData,
+    Backend, IdentityData, MutationAttempt, PlatformSnapshot, ResourceIdentity, ResourceStatus,
+    SnapshotData,
 };
 use crate::watch::{WatchCallback, WatchHandle};
 
@@ -104,6 +105,8 @@ pub(crate) struct SystemdResolved {
     bus: bus::SystemBus,
     caps: Capabilities,
     mode: Option<String>,
+    file_owner: Option<linux::detect::ResolvConfOwner>,
+    delegated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -258,20 +261,63 @@ impl SystemdResolved {
         let owner = bus::owner(&conn, RESOLVED_SERVICE)
             .await
             .map_err(dbus_error)?;
-        let mode = match Self::manager(&conn, &owner).await?.resolv_conf_mode().await {
-            Ok(mode) => Some(mode),
-            Err(zbus::Error::FDO(error))
-                if matches!(*error, zbus::fdo::Error::UnknownProperty(_)) =>
-            {
-                None
-            }
-            Err(error) => return Err(dbus_error(error)),
-        };
+        let mode = Self::read_mode(&Self::manager(&conn, &owner).await?).await?;
         Ok(Self {
             caps: capabilities(),
             bus: bus::SystemBus::new(conn),
             mode,
+            file_owner: None,
+            delegated: false,
         })
+    }
+
+    async fn read_mode(manager: &Resolve1ManagerProxy<'_>) -> Result<Option<String>> {
+        match manager.resolv_conf_mode().await {
+            Ok(mode) => Ok(Some(mode)),
+            Err(zbus::Error::FDO(error))
+                if matches!(*error, zbus::fdo::Error::UnknownProperty(_)) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(dbus_error(error)),
+        }
+    }
+
+    pub(super) fn selected_for(
+        mut self,
+        file_owner: linux::detect::ResolvConfOwner,
+        delegated: bool,
+    ) -> Self {
+        self.file_owner = Some(file_owner);
+        self.delegated = delegated;
+        self
+    }
+
+    async fn mutation_manager<'a>(
+        &self,
+        conn: &Connection,
+        owner: &'a OwnedUniqueName,
+    ) -> Result<Resolve1ManagerProxy<'a>> {
+        let manager = Self::manager(conn, owner).await?;
+        if Self::read_mode(&manager).await? != self.mode {
+            return Err(Error::BackendUnavailable(
+                "systemd-resolved resolv.conf mode changed; rebuild the DNS manager".into(),
+            ));
+        }
+        if self.delegated {
+            let nm_owner = bus::owner(conn, super::network_manager::NM_SERVICE)
+                .await
+                .map_err(dbus_error)?;
+            let (mode, _) =
+                super::network_manager::NetworkManager::read_dns_configuration(conn, &nm_owner)
+                    .await?;
+            if mode != "systemd-resolved" {
+                return Err(Error::BackendUnavailable(
+                    "NetworkManager no longer delegates DNS to systemd-resolved; rebuild the DNS manager".into(),
+                ));
+            }
+        }
+        Ok(manager)
     }
 
     pub(crate) fn mode_hint(&self) -> Option<&str> {
@@ -349,6 +395,69 @@ impl SystemdResolved {
             .set_link_default_route(ifindex, snapshot.default_route)
             .await
             .map_err(map_error)
+    }
+
+    fn mutate_bound(
+        &self,
+        identity: &ResourceIdentity,
+        expected: &PlatformSnapshot,
+        target: impl FnOnce(&ResolvedSnapshot) -> Result<ResolvedSnapshot>,
+    ) -> MutationAttempt {
+        let resource = &identity.resource;
+        let prepared = (|| {
+            let ifindex = Self::ifindex_of(resource)? as i32;
+            let expected = from_platform_snapshot(expected)?;
+            linux::detect::verify_file_owner(self.file_owner)?;
+            let (conn, owner) = self
+                .bus
+                .verified_connection(RESOLVED_SERVICE, self.kind())?;
+            let manager = block_on(self.mutation_manager(&conn, &owner))?;
+            let current = block_on(Self::snapshot_of(&manager, resource, ifindex))?;
+            if current != expected {
+                return Err(Error::ExternalModification {
+                    resource: resource.clone(),
+                    detail: "systemd-resolved configuration changed before mutation".into(),
+                });
+            }
+            let status = self.resource_status(identity)?;
+            if status != ResourceStatus::Same {
+                return Err(Error::ResourceIdentity {
+                    backend: self.kind(),
+                    resource: resource.clone(),
+                    message: format!("link incarnation is {status:?}; refusing mutation"),
+                });
+            }
+            let target = target(&current)?;
+            Ok((conn, owner, ifindex, target))
+        })();
+        let (conn, owner, ifindex, target) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return MutationAttempt::Rejected { error },
+        };
+        block_on(async {
+            let prepared = async {
+                let manager = Self::manager(&conn, &owner).await?;
+                if bus::owner(&conn, RESOLVED_SERVICE)
+                    .await
+                    .map_err(dbus_error)?
+                    != owner
+                {
+                    return Err(Error::ResourceIdentity {
+                        backend: self.kind(),
+                        resource: resource.clone(),
+                        message: "systemd-resolved changed owner before mutation".into(),
+                    });
+                }
+                Ok(manager)
+            }
+            .await;
+            match prepared {
+                Ok(manager) => MutationAttempt::from_apply_result(
+                    Self::apply_snapshot(&manager, resource, ifindex, &target).await,
+                ),
+                Err(error) => MutationAttempt::Rejected { error },
+            }
+        })
     }
 
     fn ifindex_of(resource: &ResourceId) -> Result<u32> {
@@ -448,6 +557,19 @@ impl Backend for SystemdResolved {
         self.caps.clone()
     }
 
+    fn current_capabilities(&self) -> Result<Capabilities> {
+        linux::detect::verify_file_owner(self.file_owner)?;
+        block_on(async {
+            let (conn, owner) = self
+                .bus
+                .service(RESOLVED_SERVICE)
+                .await
+                .map_err(dbus_error)?;
+            self.mutation_manager(&conn, &owner).await?;
+            Ok(self.capabilities())
+        })
+    }
+
     fn resolve_resources(
         &self,
         scope: &DnsScope,
@@ -517,29 +639,24 @@ impl Backend for SystemdResolved {
         })
     }
 
-    fn apply(&self, resource: &ResourceId, plan: &NormalizedConfig) -> Result<()> {
-        let ifindex = Self::ifindex_of(resource)? as i32;
-        let (conn, owner) = self
-            .bus
-            .verified_connection(RESOLVED_SERVICE, self.kind())?;
-        block_on(async {
-            let manager = Self::manager(&conn, &owner).await?;
-            let current = Self::snapshot_of(&manager, resource, ifindex).await?;
-            let merged = ResolvedSnapshot::merged_from_plan(&current, plan);
-            Self::apply_snapshot(&manager, resource, ifindex, &merged).await
+    fn apply_bound(
+        &self,
+        identity: &ResourceIdentity,
+        expected: &PlatformSnapshot,
+        plan: &NormalizedConfig,
+    ) -> MutationAttempt {
+        self.mutate_bound(identity, expected, |current| {
+            Ok(ResolvedSnapshot::merged_from_plan(current, plan))
         })
     }
 
-    fn restore(&self, resource: &ResourceId, snapshot: &PlatformSnapshot) -> Result<()> {
-        let ifindex = Self::ifindex_of(resource)? as i32;
-        let captured = from_platform_snapshot(snapshot)?;
-        let (conn, owner) = self
-            .bus
-            .verified_connection(RESOLVED_SERVICE, self.kind())?;
-        block_on(async {
-            let manager = Self::manager(&conn, &owner).await?;
-            Self::apply_snapshot(&manager, resource, ifindex, &captured).await
-        })
+    fn restore_bound(
+        &self,
+        identity: &ResourceIdentity,
+        expected: &PlatformSnapshot,
+        target: &PlatformSnapshot,
+    ) -> MutationAttempt {
+        self.mutate_bound(identity, expected, |_| from_platform_snapshot(target))
     }
 
     fn equivalent(&self, a: &PlatformSnapshot, b: &PlatformSnapshot) -> bool {

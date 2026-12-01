@@ -50,6 +50,7 @@ netlink-packet-core = "0.9"
 netlink-packet-route = "0.34.0"
 netlink-sys = "0.9"
 futures-lite = { version = "2", default-features = false }
+ordered-stream = "0.2"
 zbus = { version = "6.6.0", default-features = false, features = ["default-rt", "proxy"] }
 zruntime = { version = "0.2", default-features = false, features = ["event", "lock"] }
 

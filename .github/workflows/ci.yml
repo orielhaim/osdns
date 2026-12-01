@@ -96,7 +96,7 @@ jobs:
       - name: Test / all features
         run: cargo test --locked --all-features
 
-      - name: Integration / systemd-resolved and D-Bus restart
+      - name: Integration / Linux DNS services and D-Bus restart
         if: ${{ runner.os == 'Linux' }}
         shell: bash
         run: |
@@ -104,6 +104,19 @@ jobs:
           matrix=$(cargo test --locked --all-features --test backend_matrix --no-run --message-format=json |
             jq -r 'select(.reason == "compiler-artifact" and .target.name == "backend_matrix" and .executable != null) | .executable')
           sudo bash .github/scripts/linux-dbus-integration.sh resolved "$matrix"
+          work=$(mktemp -d)
+          trap 'sudo rm -rf "$work"' EXIT
+          chmod 755 "$work"
+          mkdir -p "$work/packages/partial" "$work/nm"
+          sudo apt-get update
+          sudo apt-get -o Dir::Cache::archives="$work/packages" install \
+            --download-only --reinstall --no-install-recommends -y network-manager
+          for package in "$work"/packages/*.deb; do
+            dpkg-deb -x "$package" "$work/nm"
+          done
+          sudo env PATH="$work/nm/usr/sbin:$work/nm/usr/bin:$PATH" \
+            LD_LIBRARY_PATH="$work/nm/usr/lib/$(gcc -print-multiarch)" \
+            bash .github/scripts/linux-dbus-integration.sh nm "$matrix"
 
       - name: Integration / Windows
         if: ${{ runner.os == 'Windows' }}

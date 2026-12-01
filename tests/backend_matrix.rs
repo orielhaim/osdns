@@ -352,6 +352,19 @@ fn matrix_systemd_resolved_lifecycle() {
             baseline_handles
         );
     }
+    if let Some(control) = std::env::var_os("OSDNS_DBUS_TEST_CONTROL") {
+        control_dbus(&control, "resolved-use-stub");
+        assert!(matches!(
+            manager.capabilities(),
+            Err(Error::BackendUnavailable(_))
+        ));
+        assert!(matches!(
+            manager.apply(&config),
+            Err(Error::BackendUnavailable(_))
+        ));
+        assert_eq!(manager.snapshot(&scope).unwrap(), before);
+        control_dbus(&control, "resolved-use-foreign");
+    }
     assert_dbus_watch(&manager, &resource, &scope, |server| {
         let status = std::process::Command::new("resolvectl")
             .args(["dns", target.name.to_str().unwrap(), server])
@@ -367,7 +380,7 @@ fn matrix_network_manager_lifecycle() {
     if !mutation_gate_open() {
         return;
     }
-    let (manager, _state_dir) = pinned_manager("matrix-nm", BackendKind::NetworkManager).unwrap();
+    let (manager, state_dir) = pinned_manager("matrix-nm", BackendKind::NetworkManager).unwrap();
     let target = up_interface(&manager).expect("the disposable interface must be up");
     let iface = target.name.to_str().unwrap();
     let scope = DnsScope::Interface(InterfaceSelector::Name(target.name.clone()));
@@ -400,6 +413,59 @@ fn matrix_network_manager_lifecycle() {
     lease.restore().unwrap();
     assert_eq!(manager.snapshot(&scope).unwrap(), before);
     if let Some(control) = std::env::var_os("OSDNS_DBUS_TEST_CONTROL") {
+        manager
+            .apply(&config)
+            .unwrap()
+            .debug_release_locks_keep_journal();
+        let reopened = manager_for_backend(
+            "io.osdns.matrix",
+            &state_dir,
+            BackendKind::NetworkManager,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(matches!(&reopened.recover_stale().unwrap()[..],
+            [osdns::RecoveryOutcome::Restored { resource: restored, .. }] if restored == &resource));
+        assert_eq!(reopened.snapshot(&scope).unwrap(), before);
+
+        let orphaned = manager.apply(&config).unwrap();
+        orphaned.debug_release_locks_keep_journal();
+        let journal = std::fs::read_dir(state_dir.join("journal"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+        assert!(
+            legacy["identity"]["data"]
+                .as_object_mut()
+                .unwrap()
+                .remove("bus_guid")
+                .is_some()
+        );
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&journal, &bytes).unwrap();
+        assert!(matches!(&reopened.recover_stale().unwrap()[..],
+            [osdns::RecoveryOutcome::IdentityMismatch { resource: retained, .. }] if retained == &resource));
+        assert_eq!(std::fs::read(&journal).unwrap(), bytes);
+        assert_eq!(
+            reopened.snapshot(&scope).unwrap().nameservers(),
+            config.nameservers()
+        );
+        reopened.abandon_journal(&resource).unwrap();
+        control_dbus(&control, "restart-nm-no-dns");
+        assert!(matches!(
+            manager.capabilities(),
+            Err(Error::BackendUnavailable(_))
+        ));
+        assert!(matches!(
+            manager.apply(&config),
+            Err(Error::BackendUnavailable(_))
+        ));
+        assert_eq!(manager.snapshot(&scope).unwrap(), before);
+        control_dbus(&control, "restart-nm-default");
         let stale = manager.apply(&config).unwrap();
         control_dbus(&control, "restart-service");
         assert!(stale.update(&config).is_err());
@@ -425,44 +491,51 @@ fn assert_dbus_watch(
     let (sender, receiver) = std::sync::mpsc::channel();
     let watch = manager
         .watch(std::sync::Arc::new(move |event| {
-            let _ = sender.send(event.clone());
+            let _ = sender.send((std::time::Instant::now(), event.clone()));
         }))
         .unwrap();
     let changed = osdns::DnsEvent::ResourceChanged {
         resource: resource.clone(),
     };
-    let wait = || {
+    let wait = |after| {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if receiver
+            let (delivered, event) = receiver
                 .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-                .unwrap()
-                == changed
-            {
+                .unwrap();
+            if delivered >= after && event == changed {
                 break;
             }
         }
     };
-    change("192.0.2.55");
-    wait();
-    assert_eq!(
-        manager.snapshot(scope).unwrap().nameservers(),
-        &[ip("192.0.2.55")]
-    );
+    let verify_edit = |server| {
+        let started = std::time::Instant::now();
+        change(server);
+        wait(started);
+        assert_eq!(
+            manager.snapshot(scope).unwrap().nameservers(),
+            &[ip(server)]
+        );
+    };
+    verify_edit("192.0.2.55");
     assert!(watch.is_active());
     if let Some(control) = std::env::var_os("OSDNS_DBUS_TEST_CONTROL") {
         for (action, server) in [
             ("restart-service", "192.0.2.56"),
             ("restart-bus", "192.0.2.57"),
         ] {
+            let restarted = std::time::Instant::now();
             control_dbus(&control, action);
-            wait();
-            change(server);
-            wait();
-            assert_eq!(
-                manager.snapshot(scope).unwrap().nameservers(),
-                &[ip(server)]
-            );
+            wait(restarted);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while receiver.recv_timeout(Duration::from_millis(120)).is_ok() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "restart events did not settle"
+                );
+            }
+            verify_edit(server);
+            verify_edit("192.0.2.58");
             assert!(watch.is_active());
         }
         control_dbus(&control, "stop-bus");

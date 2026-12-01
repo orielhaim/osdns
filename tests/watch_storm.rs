@@ -76,6 +76,43 @@ fn own_apply_and_restore_events_are_suppressed() {
 }
 
 #[test]
+fn delayed_internal_events_are_suppressed() {
+    let fixture = new_fixture("watch-delayed");
+    let (sent, events) = std::sync::mpsc::channel();
+    let (resume, gate) = std::sync::mpsc::channel();
+    let gate = Mutex::new(gate);
+    let watch = fixture
+        .manager
+        .watch(Arc::new(move |event| {
+            let _ = sent.send(event.clone());
+            if event
+                == &(osdns::DnsEvent::ResourceChanged {
+                    resource: resource_id(IFACE2),
+                })
+            {
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(3));
+            }
+        }))
+        .unwrap();
+    fixture
+        .fake
+        .external_change(IFACE2, state_with("9.9.9.9"))
+        .unwrap();
+    events.recv_timeout(Duration::from_secs(2)).unwrap();
+    fixture
+        .manager
+        .apply(&iface_config(1, "1.1.1.1"))
+        .unwrap()
+        .restore()
+        .unwrap();
+    // The worker was held across the former suppression deadline.
+    std::thread::sleep(Duration::from_millis(550));
+    resume.send(()).unwrap();
+    assert!(events.recv_timeout(Duration::from_millis(200)).is_err());
+    watch.stop();
+}
+
+#[test]
 fn stop_waits_for_an_in_flight_callback() {
     let fixture = new_fixture("storm-stop-in-flight");
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();

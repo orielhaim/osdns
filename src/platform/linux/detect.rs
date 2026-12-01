@@ -11,7 +11,7 @@ use crate::platform::unix::openresolv::configuration_blocks_direct;
 const RESOLV_CONF: &str = crate::platform::linux::RESOLV_CONF_PATH;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResolvConfOwner {
+pub(super) enum ResolvConfOwner {
     SystemdResolved,
     NetworkManager,
     Resolvconf,
@@ -54,6 +54,15 @@ fn resolv_conf_owner() -> ResolvConfOwner {
     }
 }
 
+pub(super) fn verify_file_owner(expected: Option<ResolvConfOwner>) -> Result<()> {
+    if expected.is_some_and(|expected| expected != resolv_conf_owner()) {
+        return Err(Error::BackendUnavailable(
+            "/etc/resolv.conf ownership changed; rebuild the DNS manager".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn unavailable(component: &str) -> Error {
     Error::BackendUnavailable(format!(
         "/etc/resolv.conf is owned by {component}, but that component is unavailable"
@@ -79,16 +88,17 @@ pub(crate) fn select(owner: &str) -> Result<Arc<dyn crate::platform::Backend>> {
         backend.mode_hint() == Some("stub") || file_owner == ResolvConfOwner::SystemdResolved
     }) && let Some(backend) = resolved
     {
-        return Ok(Arc::new(backend));
+        return Ok(Arc::new(backend.selected_for(file_owner, false)));
     }
     let (nm_mode, nm_rc_manager) = network_manager
         .as_ref()
         .map(NetworkManager::dns_configuration)
         .unwrap_or(("", ""));
-    if nm_mode == "systemd-resolved"
-        && let Some(backend) = resolved
-    {
-        return Ok(Arc::new(backend));
+    if nm_mode == "systemd-resolved" {
+        let backend = resolved.ok_or_else(|| Error::BackendUnavailable(
+            "NetworkManager delegates DNS to systemd-resolved, but systemd-resolved is unavailable".into(),
+        ))?;
+        return Ok(Arc::new(backend.selected_for(file_owner, true)));
     }
     if nm_rc_manager == "resolvconf" {
         let probe = resolvconf::probe().ok_or_else(|| {
@@ -99,12 +109,13 @@ pub(crate) fn select(owner: &str) -> Result<Arc<dyn crate::platform::Backend>> {
         })?;
         return Ok(Arc::new(resolvconf::new(probe, owner)));
     }
-    let nm_owns_directly = network_manager.is_some()
+    let nm_owns_directly = nm_mode != "none"
+        && network_manager.is_some()
         && (file_owner == ResolvConfOwner::NetworkManager
             || nm_mode == "dnsmasq"
             || matches!(nm_rc_manager, "file" | "symlink" | "managed"));
     if nm_owns_directly && let Some(backend) = network_manager {
-        return Ok(Arc::new(backend));
+        return Ok(Arc::new(backend.selected_for(file_owner)));
     }
 
     if file_owner == ResolvConfOwner::Resolvconf {

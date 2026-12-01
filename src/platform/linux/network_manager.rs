@@ -19,7 +19,7 @@ use crate::platform::{
 };
 use crate::watch::{WatchCallback, WatchHandle};
 
-const NM_SERVICE: &str = "org.freedesktop.NetworkManager";
+pub(super) const NM_SERVICE: &str = "org.freedesktop.NetworkManager";
 const NM_PATH: &str = "/org/freedesktop/NetworkManager";
 const NM_DEVICES: &str = "/org/freedesktop/NetworkManager/Devices/";
 const NM_ACTIVATIONS: &str = "/org/freedesktop/NetworkManager/ActiveConnection/";
@@ -73,6 +73,7 @@ pub(crate) struct NetworkManager {
     caps: Capabilities,
     dns_mode: String,
     rc_manager: String,
+    file_owner: Option<linux::detect::ResolvConfOwner>,
 }
 
 impl NetworkManager {
@@ -84,21 +85,48 @@ impl NetworkManager {
 
     pub(super) async fn from_connection(conn: Connection) -> Result<Self> {
         let owner = bus::owner(&conn, NM_SERVICE).await.map_err(dbus_error)?;
-        let dns = NmDnsManagerProxy::builder(&conn)
-            .destination(&*owner)
-            .cache_properties(CacheProperties::No)
-            .build()
-            .await
-            .map_err(dbus_error)?;
-        let (dns_mode, rc_manager) = futures_lite::future::try_zip(dns.mode(), dns.rc_manager())
-            .await
-            .map_err(dbus_error)?;
+        let (dns_mode, rc_manager) = Self::read_dns_configuration(&conn, &owner).await?;
         Ok(Self {
             caps: capabilities(&dns_mode),
             bus: Arc::new(bus::SystemBus::new(conn)),
             dns_mode,
             rc_manager,
+            file_owner: None,
         })
+    }
+
+    pub(super) async fn read_dns_configuration(
+        conn: &Connection,
+        owner: &OwnedUniqueName,
+    ) -> Result<(String, String)> {
+        let dns = NmDnsManagerProxy::builder(conn)
+            .destination(&**owner)
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .map_err(dbus_error)?;
+        futures_lite::future::try_zip(dns.mode(), dns.rc_manager())
+            .await
+            .map_err(dbus_error)
+    }
+
+    async fn validate_dns_configuration(
+        &self,
+        conn: &Connection,
+        owner: &OwnedUniqueName,
+    ) -> Result<()> {
+        let (mode, rc_manager) = Self::read_dns_configuration(conn, owner).await?;
+        if (mode.as_str(), rc_manager.as_str()) != self.dns_configuration() {
+            return Err(Error::BackendUnavailable(
+                "NetworkManager DNS configuration changed; rebuild the DNS manager".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn selected_for(mut self, file_owner: linux::detect::ResolvConfOwner) -> Self {
+        self.file_owner = Some(file_owner);
+        self
     }
 
     pub(crate) fn dns_configuration(&self) -> (&str, &str) {
@@ -114,6 +142,7 @@ impl NetworkManager {
     ) -> MutationAttempt {
         let prepared = (|| {
             let recorded = NmResourceIdentity::decode(identity)?;
+            linux::detect::verify_file_owner(self.file_owner)?;
             let (conn, owner) = self.bus.verified_connection(NM_SERVICE, self.kind())?;
             Ok((recorded, conn, owner))
         })();
@@ -124,7 +153,7 @@ impl NetworkManager {
         block_on(async {
             let resource = &identity.resource;
             let prepared = async {
-                if !recorded.same_service(&conn, &owner) {
+                if !recorded.same_service(conn.server_guid().as_str(), owner.as_str()) {
                     return Err(activation_changed(resource, operation, ResourceStatus::Ambiguous));
                 }
                 let device = Self::device(&conn, &owner, recorded.device_path.as_str())
@@ -145,6 +174,7 @@ impl NetworkManager {
                         detail: format!("the applied connection changed since ownership was verified (expected version {}, found {version})", expected.version),
                     });
                 }
+                self.validate_dns_configuration(&conn, &owner).await?;
                 Self::with_dns_fields(&mut settings, fields).map_err(dbus_error)?;
                 if owner != bus::owner(&conn, NM_SERVICE).await.map_err(dbus_error)? {
                     return Err(activation_changed(resource, operation, ResourceStatus::Ambiguous));
@@ -375,10 +405,24 @@ fn dbus_error(error: zbus::Error) -> Error {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct NmSnapshotData {
-    fields: crate::platform::text_config::NmDnsFields,
+    #[serde(deserialize_with = "deserialize_dns_fields")]
+    fields: NmDnsFields,
     /// `version_id` from `GetAppliedConnection` at capture time. `0`
     /// carries no comparison token and is rejected for mutation.
     version: u64,
+}
+
+fn deserialize_dns_fields<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<NmDnsFields, D::Error> {
+    let mut fields = <NmDnsFields as serde::Deserialize>::deserialize(input)?;
+    if fields.ipv4_dns_data.is_some() {
+        fields.ipv4_dns.clear();
+    }
+    if fields.ipv6_dns_data.is_some() {
+        fields.ipv6_dns.clear();
+    }
+    Ok(fields)
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -425,12 +469,8 @@ impl NmResourceIdentity {
         }
         Ok(decoded)
     }
-    fn same_service(&self, conn: &Connection, owner: &OwnedUniqueName) -> bool {
-        self.service_owner == owner.as_str()
-            && self
-                .bus_guid
-                .as_deref()
-                .is_none_or(|guid| guid == conn.server_guid().as_str())
+    fn same_service(&self, bus_guid: &str, owner: &str) -> bool {
+        self.service_owner == owner && self.bus_guid.as_deref() == Some(bus_guid)
     }
 }
 
@@ -547,10 +587,9 @@ fn dns_fields(settings: &Settings) -> zbus::Result<NmDnsFields> {
             .map(Option::unwrap_or_default)
     };
     let mut fields = NmDnsFields {
-        ipv4_dns: array(get("ipv4", "dns"))?,
         ipv4_dns_search: array(get("ipv4", "dns-search"))?,
         ipv4_ignore_auto_dns: boolean("ipv4")?,
-        ipv6_dns: array(get("ipv6", "dns"))?,
+
         ipv6_dns_search: array(get("ipv6", "dns-search"))?,
         ipv6_ignore_auto_dns: boolean("ipv6")?,
         ..NmDnsFields::default()
@@ -570,6 +609,8 @@ fn dns_fields(settings: &Settings) -> zbus::Result<NmDnsFields> {
         } else {
             fields.ipv4_dns_data = Some(data);
         }
+    } else {
+        fields.ipv4_dns = array(get("ipv4", "dns"))?;
     }
     if let Some(data) = get("ipv6", "dns-data") {
         let data: Vec<String> = data.try_clone()?.try_into()?;
@@ -582,6 +623,8 @@ fn dns_fields(settings: &Settings) -> zbus::Result<NmDnsFields> {
         } else {
             fields.ipv6_dns_data = Some(data);
         }
+    } else {
+        fields.ipv6_dns = array(get("ipv6", "dns"))?;
     }
     Ok(fields)
 }
@@ -593,6 +636,15 @@ impl Backend for NetworkManager {
 
     fn capabilities(&self) -> Capabilities {
         self.caps.clone()
+    }
+
+    fn current_capabilities(&self) -> Result<Capabilities> {
+        linux::detect::verify_file_owner(self.file_owner)?;
+        block_on(async {
+            let (conn, owner) = self.bus.service(NM_SERVICE).await.map_err(dbus_error)?;
+            self.validate_dns_configuration(&conn, &owner).await?;
+            Ok(self.capabilities())
+        })
     }
 
     fn resolve_resources(
@@ -640,11 +692,14 @@ impl Backend for NetworkManager {
     fn resource_status(&self, identity: &ResourceIdentity) -> Result<ResourceStatus> {
         let resource = &identity.resource;
         let recorded = NmResourceIdentity::decode(identity)?;
+        if recorded.bus_guid.is_none() {
+            return Ok(ResourceStatus::Ambiguous);
+        }
         classify_lifetime_result(
             resource,
             block_on(async {
                 let (conn, owner) = self.bus.service(NM_SERVICE).await.map_err(dbus_error)?;
-                if !recorded.same_service(&conn, &owner) {
+                if !recorded.same_service(conn.server_guid().as_str(), owner.as_str()) {
                     return Ok(ResourceStatus::Ambiguous);
                 }
                 let device = Self::device(&conn, &owner, recorded.device_path.as_str())
@@ -721,14 +776,24 @@ impl Backend for NetworkManager {
 
     fn public_state(&self, snapshot: &PlatformSnapshot, scope: &DnsScope) -> Result<DnsConfig> {
         let fields = Self::fields_from_snapshot(snapshot)?;
+        if fields.ipv4_dns_data.is_some() || fields.ipv6_dns_data.is_some() {
+            return Err(Error::unsupported(
+                self.kind(),
+                "NetworkManager DNS server entries include transport, port, scope, or other data that DnsConfig cannot represent",
+            ));
+        }
         let mut nameservers = Vec::new();
         for raw in &fields.ipv4_dns {
             nameservers.push(IpAddr::V4(Ipv4Addr::from(raw.to_ne_bytes())));
         }
         for bytes in &fields.ipv6_dns {
-            if let Ok(octets) = <[u8; 16]>::try_from(bytes.as_slice()) {
-                nameservers.push(IpAddr::V6(Ipv6Addr::from(octets)));
-            }
+            let octets = <[u8; 16]>::try_from(bytes.as_slice()).map_err(|_| {
+                Error::unsupported(
+                    self.kind(),
+                    "NetworkManager returned an invalid IPv6 DNS server address",
+                )
+            })?;
+            nameservers.push(IpAddr::V6(Ipv6Addr::from(octets)));
         }
         let entries = &fields.ipv4_dns_search;
         let (search, routing) = crate::platform::text_config::parse_nm_search_entries(entries);
@@ -835,6 +900,49 @@ mod identity_tests {
             i32::try_from(&settings["ipv4"]["dns-priority"]).unwrap(),
             -50
         );
+    }
+
+    #[test]
+    fn modern_dns_ignores_conflicting_legacy_addresses() {
+        let mut settings = Settings::new();
+        let ipv4 = settings.entry("ipv4".into()).or_default();
+        ipv4.insert("dns".into(), OwnedVariant::from(false));
+        ipv4.insert(
+            "dns-data".into(),
+            Variant::from(vec!["192.0.2.53"]).try_into().unwrap(),
+        );
+        let ipv6 = settings.entry("ipv6".into()).or_default();
+        ipv6.insert(
+            "dns".into(),
+            Variant::from(vec![vec![1u8; 16]]).try_into().unwrap(),
+        );
+        let servers = vec!["2001:db8::53", "dns+tls://[2001:db8::54]#resolver.example"];
+        ipv6.insert(
+            "dns-data".into(),
+            Variant::from(&servers).try_into().unwrap(),
+        );
+        let fields = dns_fields(&settings).unwrap();
+        assert_eq!(fields.ipv4_dns, [u32::from_ne_bytes([192, 0, 2, 53])]);
+        assert!(fields.ipv6_dns.is_empty());
+        assert_eq!(fields.ipv6_dns_data.unwrap(), servers);
+    }
+
+    #[test]
+    fn reused_owner_requires_the_original_bus_guid() {
+        let mut identity: NmResourceIdentity = serde_json::from_value(serde_json::json!({
+            "ifname": "eth0",
+            "device_path": "/org/freedesktop/NetworkManager/Devices/1",
+            "active_path": "/org/freedesktop/NetworkManager/ActiveConnection/1",
+            "connection_uuid": uuid::Uuid::nil(),
+            "service_owner": ":1.42"
+        }))
+        .unwrap();
+        let original = "12345678901234567890123456789012";
+        assert!(!identity.same_service(original, ":1.42"));
+        identity.bus_guid = Some(original.into());
+        assert!(identity.same_service(original, ":1.42"));
+        assert!(!identity.same_service("22345678901234567890123456789012", ":1.42"));
+        assert!(!identity.same_service(original, ":1.43"));
     }
 
     #[test]

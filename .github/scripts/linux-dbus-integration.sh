@@ -49,14 +49,34 @@ stop_process() {
     wait_for test ! -e "/proc/$pid"
 }
 
+inside_fixture() {
+    [[ -f $state/mount-namespace && $(<"$state/mount-namespace") == "$(readlink /proc/self/ns/mnt)" ]]
+}
+
 case "$1" in
-    restart-service|restart-bus|stop-bus)
-        if [[ $1 != restart-service ]]; then
+    resolved-use-stub)
+        inside_fixture
+        ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+        exit
+        ;;
+    resolved-use-foreign)
+        inside_fixture
+        rm -f /etc/resolv.conf
+        printf 'nameserver 192.0.2.53\n' >/etc/resolv.conf
+        exit
+        ;;
+    restart-service|restart-bus|stop-bus|restart-nm-no-dns|restart-nm-default)
+        inside_fixture
+        if [[ $1 == restart-bus || $1 == stop-bus ]]; then
             stop_process bus
             rm -f /run/dbus/system_bus_socket
         fi
         stop_process service
         if [[ $1 == stop-bus ]]; then exit; fi
+        case "$1" in
+            restart-nm-no-dns) sed -i 's/^dns=.*/dns=none/' "$state/nm.conf" ;;
+            restart-nm-default) sed -i 's/^dns=.*/dns=default/' "$state/nm.conf" ;;
+        esac
         if [[ $OSDNS_DBUS_BACKEND == nm ]] && ip link show "$OSDNS_TEST_INTERFACE" >/dev/null 2>&1; then
             ip link delete "$OSDNS_TEST_INTERFACE"
         fi
@@ -65,9 +85,10 @@ case "$1" in
         exit
         ;;
     resolved|nm)
-        exec unshare --mount --net --pid --fork --kill-child --mount-proc bash "$0" isolated "$@"
+        exec unshare --mount --net --uts --ipc --pid --fork --kill-child --mount-proc bash "$0" isolated "$@"
         ;;
     isolated)
+        [[ $$ == 1 ]]
         shift
         export OSDNS_DBUS_BACKEND=$1
         export OSDNS_DBUS_TEST_CONTROL
@@ -81,6 +102,9 @@ mount -t sysfs sysfs /sys
 mount -t tmpfs tmpfs /run
 mount -t tmpfs tmpfs /var/lib
 mkdir -p "$state" /run/dbus
+readlink /proc/self/ns/mnt >"$state/mount-namespace"
+mkdir "$state/etc" "$state/work"
+mount -t overlay overlay -o "lowerdir=/etc,upperdir=$state/etc,workdir=$state/work" /etc
 cat >"$state/bus.conf" <<'EOF'
 <busconfig>
     <type>system</type>
@@ -97,14 +121,13 @@ EOF
 
 ip link set lo up
 if [[ $OSDNS_DBUS_BACKEND == resolved ]]; then
+    bash "$0" resolved-use-foreign
     mkdir -p /run/systemd/resolve/netif
     chown -R systemd-resolve:systemd-resolve /run/systemd/resolve
     ip link add "$OSDNS_TEST_INTERFACE" type dummy
     ip link set "$OSDNS_TEST_INTERFACE" up
     test_filter=matrix_systemd_resolved_lifecycle
 else
-    mkdir "$state/etc" "$state/work"
-    mount -t overlay overlay -o "lowerdir=/etc,upperdir=$state/etc,workdir=$state/work" /etc
     cat >"$state/nm.conf" <<'EOF'
 [main]
 plugins=keyfile

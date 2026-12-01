@@ -843,6 +843,7 @@ dependencies = [
  "netlink-sys",
  "nix 0.32.0",
  "notify",
+ "ordered-stream",
  "osdns",
  "parking_lot",
  "private-fs",

@@ -5,8 +5,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use futures_lite::{StreamExt, future};
-use zbus::fdo::{DBusProxy, NameOwnerChangedStream};
+use futures_lite::future;
+use ordered_stream::{Join, OrderedStreamExt, join};
+use zbus::fdo::{DBusProxy, NameOwnerChanged};
+use zbus::message::Sequence;
 use zbus::names::{BusName, OwnedUniqueName};
 use zbus::{Connection, MatchRule, Message, MessageStream, block_on};
 use zruntime::lock::Mutex;
@@ -97,8 +99,8 @@ pub(super) async fn owner(
 
 struct Subscription {
     conn: Connection,
-    owners: NameOwnerChangedStream,
-    properties: MessageStream,
+    messages: Join<MessageStream, MessageStream>,
+    owner_snapshot: Option<Sequence>,
     owner: Option<OwnedUniqueName>,
 }
 
@@ -112,9 +114,19 @@ impl Subscription {
     async fn open(service: &'static str, path: &'static str) -> zbus::Result<Self> {
         let conn = connect().await?;
         let bus = DBusProxy::new(&conn).await?;
-        let owners = bus
-            .receive_name_owner_changed_with_args(&[(0, service)])
-            .await?;
+        let owners = MessageStream::for_match_rule(
+            MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .sender("org.freedesktop.DBus")
+                .interface("org.freedesktop.DBus")
+                .path("/org/freedesktop/DBus")
+                .member("NameOwnerChanged")
+                .arg(0, service)
+                .build()?,
+            &conn,
+            None,
+        )
+        .await?;
         let rule = MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
             .sender(service)
@@ -122,16 +134,24 @@ impl Subscription {
             .member("PropertiesChanged")
             .path_namespace(path)
             .build()?;
-        let owner = match bus.get_name_owner(BusName::try_from(service)?).await {
-            Ok(owner) => Some(owner),
-            Err(zbus::fdo::Error::NameHasNoOwner(_)) => None,
-            Err(error) => return Err(error.into()),
-        };
+        let (owner, owner_snapshot) =
+            match bus.inner().call_method("GetNameOwner", &(service,)).await {
+                Ok(reply) => (
+                    Some(reply.body().deserialize()?),
+                    Some(reply.recv_position()),
+                ),
+                Err(zbus::Error::FDO(error))
+                    if matches!(*error, zbus::fdo::Error::NameHasNoOwner(_)) =>
+                {
+                    (None, None)
+                }
+                Err(error) => return Err(error),
+            };
         let properties = MessageStream::for_match_rule(rule, &conn, None).await?;
         Ok(Self {
             conn,
-            owners,
-            properties,
+            messages: join(owners, properties),
+            owner_snapshot,
             owner,
         })
     }
@@ -140,26 +160,37 @@ impl Subscription {
         &mut self,
         change: &mut impl AsyncFnMut(&Connection, &OwnedUniqueName, Message) -> Result<Option<Change>>,
     ) -> Change {
-        loop {
-            let message = future::or(
-                async {
-                    let signal = self.owners.next().await?;
-                    let args = signal.args().ok()?;
-                    self.owner = args
-                        .new_owner()
-                        .as_ref()
-                        .map(|owner| owner.to_owned().into());
-                    Some(None)
-                },
-                async { self.properties.next().await?.ok().map(Some) },
-            )
-            .await;
-            let Some(message) = message else {
-                return Change::Disconnected;
-            };
-            let Some(message) = message else {
-                return Change::Resync;
-            };
+        while let Some(Ok(message)) = self.messages.next().await {
+            if message
+                .header()
+                .sender()
+                .is_some_and(|sender| sender.as_str() == "org.freedesktop.DBus")
+            {
+                let position = message.recv_position();
+                if self
+                    .owner_snapshot
+                    .is_some_and(|snapshot| position <= snapshot)
+                {
+                    continue;
+                }
+                let Some(signal) = NameOwnerChanged::from_message(message) else {
+                    continue;
+                };
+                let Ok(args) = signal.args() else {
+                    return Change::Disconnected;
+                };
+                let owner = args
+                    .new_owner()
+                    .as_ref()
+                    .map(|owner| owner.to_owned().into());
+                if owner != self.owner {
+                    self.owner = owner;
+                    if self.owner.is_some() {
+                        return Change::Resync;
+                    }
+                }
+                continue;
+            }
             let Some(owner) = self.owner.as_ref() else {
                 continue;
             };
@@ -172,6 +203,7 @@ impl Subscription {
                 Err(_) => return Change::Resync,
             }
         }
+        Change::Disconnected
     }
 }
 
@@ -254,6 +286,9 @@ pub(super) fn watch(
                             return;
                         };
                         subscription = replacement;
+                        if subscription.owner.is_none() {
+                            continue;
+                        }
                     }
                 }
                 let current = scan().ok();
