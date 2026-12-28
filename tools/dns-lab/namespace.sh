@@ -4,7 +4,12 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 cp -a --no-preserve=ownership --reflink=auto "$1"/. "$root"/
-install -m 755 "$2" "$root/osdns-test"
+# The chroot has no Rust toolchain. Nextest reads the workspace manifest
+# and the packaged build metadata without mounting the source checkout.
+install -m 644 "$2" "$root/dns.tar.zst"
+install -m 755 "$4" "$root/cargo-nextest"
+install -m 644 "$here/../../Cargo.toml" "$root/Cargo.toml"
+install -m 644 "$here/../../.config/nextest.toml" "$root/nextest.toml"
 install -m 755 "$here/setup.sh" "$root/lab-setup"
 if [[ $3 = debian-legacy ]]; then
     install -m 644 "${OSDNS_LAB_DEBIAN_DEB:?supply an older Debian resolvconf package}" "$root/packages/legacy.deb"

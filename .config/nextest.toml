@@ -1,0 +1,44 @@
+# Profile inheritance and JUnit ignored-test reporting must work on BSD too.
+nextest-version = { required = "0.9.145" }
+
+[profile.default]
+# Surface stuck watchers and children that retain a captured output pipe.
+slow-timeout = { period = "15s", terminate-after = 4 }
+leak-timeout = { period = "1s", result = "fail" }
+
+# Process-local mutexes cannot serialize host DNS changes across test binaries.
+[test-groups.serial]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = """
+    binary(=backend_matrix) | binary(=dns_lab)
+    | binary(=linux) | binary(=macos) | binary(=windows)
+    | test(=platform::macos::session::tests::session_creation_and_detachment)
+"""
+test-group = "serial"
+slow-timeout = { period = "30s", terminate-after = 6 }
+
+# NetBSD 11's pkgsrc runner intermittently fails concurrent spawns with
+# EBADF. Keep its other tests in the same single-slot group as the lab.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "netbsd")'
+test-group = "serial"
+
+[profile.ci]
+fail-fast = false
+status-level = "slow"
+final-status-level = "slow"
+junit.path = "junit.xml"
+junit.report-skipped = "ignored"
+
+# Each profile has its own report directory. Keep all three on the same runner.
+[profile.ci-all]
+inherits = "ci"
+
+[profile.ci-minimal]
+inherits = "ci"
+
+[profile.lab]
+# Keep receiver counts and recovery timing visible for successful cases too.
+success-output = "immediate"

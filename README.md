@@ -234,8 +234,12 @@ It preserves incompatible journals and refuses to use them as ownership proof.
 
 ## Development
 
-Run `cargo test --locked --all-features` for routine coverage. Privileged
-network tests require isolated guests or namespaces. See the
+Install [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/)
+0.9.145 or newer. Run `cargo nextest run --workspace --locked` for routine
+tests. Append `--all-features` to include optional features. Run
+`cargo test --doc --workspace --locked` separately for the rustdoc examples.
+
+Privileged DNS tests require isolated guests or namespaces. See the
 [architecture and upstream findings](docs/architecture.md),
 [validation and lab guide](docs/validation.md) and [changelog](CHANGELOG.md).
 

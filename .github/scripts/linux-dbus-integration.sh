@@ -215,8 +215,15 @@ if [[ ${OSDNS_LAB_BACKEND:-} == nm-resolved ]]; then
     wait_for busctl --quiet status org.freedesktop.resolve1 >/dev/null 2>&1 || { cat "$state/resolved.log"; exit 1; }
 fi
 start_service
+# The caller built both targets before elevation. The isolated namespace
+# only needs the runner and the archive, with no compiler or index access.
+archive=$2
+runner=$3
+selection=()
+binary=backend_matrix
 if [[ -n ${OSDNS_LAB_BACKEND:-} ]]; then
-    "$2" --ignored --exact "$test_filter" --nocapture
-else
-    "$2" --exact "$test_filter" --nocapture
+    selection=(--run-ignored only)
+    binary=dns_lab
 fi
+"$runner" nextest run --profile lab --archive-file "$archive" --no-tests fail \
+    "${selection[@]}" -E "binary(=$binary) & test(=$test_filter)"

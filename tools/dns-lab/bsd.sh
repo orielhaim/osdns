@@ -19,8 +19,6 @@ if [ -x /usr/local/sbin/resolvconf ]; then OSDNS_BSD_RESOLVCONF=/usr/local/sbin/
 else OSDNS_BSD_RESOLVCONF=$(command -v resolvconf); fi
 export OSDNS_BSD_RESOLVCONF
 "$OSDNS_BSD_RESOLVCONF" --version
-cargo test --locked --all-features --test backend_matrix --test dns_lab --no-run
-export CARGO_NET_OFFLINE=true
 work=$(mktemp -d /var/run/osdns-lab.XXXXXX)
 aliases=
 cleanup() {
@@ -38,6 +36,12 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+# Capture the build once, before taking the resolver offline. Each phase
+# can then run a different filter without rebuilding or refreshing the index.
+cargo metadata --locked --all-features --format-version 1 >"$work/cargo.json"
+cargo nextest list --locked --all-features --test backend_matrix --test dns_lab \
+    --list-type binaries-only --message-format json >"$work/binaries.json"
+export CARGO_NET_OFFLINE=true
 if [ -e /etc/resolv.conf ] || [ -L /etc/resolv.conf ]; then mv /etc/resolv.conf "$work/original"; fi
 if [ -e /etc/resolvconf.conf ] || [ -L /etc/resolvconf.conf ]; then mv /etc/resolvconf.conf "$work/config"; fi
 if [ -d /var/run/resolvconf ]; then mv /var/run/resolvconf "$work/original-state"; fi
@@ -46,12 +50,18 @@ for address in 192.0.2.53 198.51.100.53 203.0.113.53; do
     ifconfig lo0 inet "$address/32" alias
     aliases="$aliases $address"
 done
+run_lab() {
+    cargo nextest run --profile lab --no-tests fail --cargo-metadata "$work/cargo.json" \
+        --binaries-metadata "$work/binaries.json" "$@"
+}
 matrix() {
-    cargo test --locked --all-features --test backend_matrix "$1" -- --nocapture --test-threads=1
+    run_lab -E "binary(=backend_matrix) & test(/^$1/)"
 }
-resolution() {
-    OSDNS_BSD_PROFILE="$1" cargo test --locked --all-features --test dns_lab bsd::native_resolution_and_withdrawal -- --ignored --exact --nocapture
-}
+resolution() (
+    export OSDNS_BSD_PROFILE="$1"
+    run_lab --run-ignored only \
+        -E 'binary(=dns_lab) & test(=bsd::native_resolution_and_withdrawal)'
+)
 
 printf 'nameserver 192.0.2.53\n' > /etc/resolv.conf
 chmod 0644 /etc/resolv.conf
@@ -65,4 +75,5 @@ matrix matrix_bsd_openresolv
 resolution openresolv
 
 printf 'state_dir=%s\nresolv_conf=/etc/resolv.conf\nresolvconf=YES\n' "$work/custom" >/etc/resolvconf.conf
-OSDNS_BSD_CUSTOM_STATE=1 matrix matrix_bsd_custom_openresolv_state_is_refused
+export OSDNS_BSD_CUSTOM_STATE=1
+matrix matrix_bsd_custom_openresolv_state_is_refused

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # This file is copied into a throwaway root by namespace.sh.
-[[ $$ == 1 && $0 == /lab-setup && -x /osdns-test && $(id -u) == 0 ]] || exit 2
+[[ $$ == 1 && $0 == /lab-setup && -x /cargo-nextest && -f /dns.tar.zst && $(id -u) == 0 ]] || exit 2
 export OSDNS_ALLOW_SYSTEM_MUTATION=1 OSDNS_LAB_BACKEND=$1
 export RES_OPTIONS='attempts:1 timeout:1'
 echo disposable-netns >/run/osdns-lab
@@ -108,5 +108,11 @@ CONF
     ;;
 *) exit 2;;
 esac
-/osdns-test --ignored --exact linux::native_resolution_and_transitions --nocapture
-if [[ $OSDNS_LAB_BACKEND = debian ]]; then /osdns-test --ignored --exact linux::classic_failure_and_recovery --nocapture; fi
+run_lab() {
+    /cargo-nextest nextest run --profile lab --config-file /nextest.toml \
+        --archive-file /dns.tar.zst --workspace-remap / --no-tests fail \
+        --run-ignored only -E "binary(=dns_lab) & test(=linux::$1)"
+}
+run_lab native_resolution_and_transitions
+# The failure scenarios deliberately replace the native command. Run them last.
+if [[ $OSDNS_LAB_BACKEND = debian ]]; then run_lab classic_failure_and_recovery; fi

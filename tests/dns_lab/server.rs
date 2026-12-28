@@ -1,7 +1,7 @@
 //! Narrow test authority. Echo exactly one ordinary question, record it,
 //! and give each endpoint distinguishable A and AAAA answers with TTL zero.
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -33,6 +33,11 @@ impl Server {
         let endpoint = SocketAddr::new(address, 53);
         let udp = UdpSocket::bind(endpoint).unwrap();
         let tcp = TcpListener::bind(endpoint).unwrap();
+        Self::with_sockets(udp, tcp, id)
+    }
+
+    fn with_sockets(udp: UdpSocket, tcp: TcpListener, id: u8) -> Self {
+        let address = udp.local_addr().unwrap().ip();
         udp.set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         tcp.set_nonblocking(true).unwrap();
@@ -55,42 +60,20 @@ impl Server {
                 }
             }
         }));
-        let stop = Arc::clone(&stopped);
-        let tcp_log = Arc::clone(&log);
-        threads.push(thread::spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                let Ok((mut stream, _)) = tcp.accept() else {
-                    thread::sleep(Duration::from_millis(2));
-                    continue;
-                };
-                stream
-                    .set_read_timeout(Some(Duration::from_millis(200)))
-                    .unwrap();
-                stream
-                    .set_write_timeout(Some(Duration::from_millis(200)))
-                    .unwrap();
-                while !stop.load(Ordering::Acquire) {
-                    let mut len = [0; 2];
-                    if stream.read_exact(&mut len).is_err() {
-                        break;
-                    }
-                    let mut query = vec![0u8; usize::from(u16::from_be_bytes(len))];
-                    if query.len() > 4096 || stream.read_exact(&mut query).is_err() {
-                        break;
-                    }
-                    let Some(reply) = respond(&query, true, answer, &tcp_log) else {
-                        break;
-                    };
-                    if stream
-                        .write_all(&(reply.len() as u16).to_be_bytes())
-                        .is_err()
-                        || stream.write_all(&reply).is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-        }));
+        // The Windows resolver can retry A and AAAA on separate TCP
+        // connections and leave the first open. Serve both concurrently,
+        // without starting an unbounded number of per-connection threads.
+        // On Windows a duplicated socket can block in accept even when the
+        // original is nonblocking. Both workers share the same handle.
+        let tcp = Arc::new(tcp);
+        for _ in 0..2 {
+            let listener = Arc::clone(&tcp);
+            let stop = Arc::clone(&stopped);
+            let tcp_log = Arc::clone(&log);
+            threads.push(thread::spawn(move || {
+                serve_tcp(&listener, &stop, answer, &tcp_log);
+            }));
+        }
         Self {
             address,
             answer,
@@ -122,6 +105,48 @@ impl Drop for Server {
             worker.join().unwrap();
         }
     }
+}
+
+fn serve_tcp(listener: &TcpListener, stop: &AtomicBool, answer: [IpAddr; 2], log: &Log) {
+    let mut buffer = [0u8; 4096];
+    while !stop.load(Ordering::Acquire) {
+        let Ok((mut stream, _)) = listener.accept() else {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        // Accepted sockets may inherit nonblocking mode from the listener.
+        stream.set_nonblocking(false).unwrap();
+        let timeout = Some(Duration::from_millis(200));
+        stream.set_read_timeout(timeout).unwrap();
+        stream.set_write_timeout(timeout).unwrap();
+        while !stop.load(Ordering::Acquire) {
+            let mut len = [0; 2];
+            if stream.read_exact(&mut len).is_err() {
+                break;
+            }
+            let Some(query) = buffer.get_mut(..usize::from(u16::from_be_bytes(len))) else {
+                break;
+            };
+            if stream.read_exact(query).is_err() {
+                break;
+            }
+            let Some(reply) = respond(query, true, answer, log) else {
+                break;
+            };
+            if write_frame(&mut stream, &reply).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+// Send a complete DNS frame together. Sending only the length prefix
+// first can stall the payload behind a delayed TCP ACK.
+fn write_frame(stream: &mut TcpStream, message: &[u8]) -> std::io::Result<()> {
+    let mut frame = Vec::with_capacity(message.len() + 2);
+    frame.extend((message.len() as u16).to_be_bytes());
+    frame.extend_from_slice(message);
+    stream.write_all(&frame)
 }
 
 fn respond(request: &[u8], tcp: bool, answer: [IpAddr; 2], log: &Log) -> Option<Vec<u8>> {
@@ -187,4 +212,34 @@ fn malformed_datagrams_are_not_reflected() {
         assert!(respond(request, false, [IpAddr::from([127, 0, 0, 1]); 2], &log).is_none());
     }
     assert!(log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn tcp_fallback_handles_two_open_connections_and_shuts_down() {
+    let tcp = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = tcp.local_addr().unwrap();
+    let udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    let server = Server::with_sockets(udp, tcp, 1);
+    let mut v4 = TcpStream::connect(endpoint).unwrap();
+    let mut v6 = TcpStream::connect(endpoint).unwrap();
+    let exchange = |stream: &mut TcpStream, kind: u16| {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut question = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x03tcp\x04test\0".to_vec();
+        question.extend(kind.to_be_bytes());
+        question.extend(1u16.to_be_bytes());
+        write_frame(stream, &question).unwrap();
+        let mut size = [0; 2];
+        stream.read_exact(&mut size).unwrap();
+        let mut answer = vec![0; usize::from(u16::from_be_bytes(size))];
+        stream.read_exact(&mut answer).unwrap();
+        assert_eq!(answer[6..8], [0, 1]);
+        assert_eq!(&answer[12..question.len()], &question[12..]);
+    };
+    // The first stream must still work after a query on the second.
+    exchange(&mut v4, 1);
+    exchange(&mut v6, 28);
+    exchange(&mut v4, 1);
+    assert_eq!(server.received("tcp.test").len(), 3);
 }

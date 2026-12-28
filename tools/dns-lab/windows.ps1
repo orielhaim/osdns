@@ -4,8 +4,7 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $manifest = Join-Path $repo 'Cargo.toml'
 $wsb = (Get-Command wsb.exe -CommandType Application).Source
-$artifacts = cargo test --manifest-path $manifest --locked --all-features --no-run --message-format=json --test windows --test backend_matrix --test dns_lab
-if ($LASTEXITCODE -ne 0) { throw 'Could not build the Windows test binaries' }
+$runner = (Get-Command cargo-nextest.exe -CommandType Application).Source
 
 $id = [guid]::NewGuid().ToString()
 $work = Join-Path $repo "target\osdns-windows-$id"
@@ -15,12 +14,11 @@ $started = $false
 New-Item -ItemType Directory -Path $work | Out-Null
 try {
     New-Item -ItemType Directory -Path $inputDir, $outputDir | Out-Null
-    foreach ($line in $artifacts) {
-        $item = $line | ConvertFrom-Json
-        if ($item.executable -and $item.target.kind -contains 'test') {
-            Copy-Item -LiteralPath $item.executable -Destination (Join-Path $inputDir "$($item.target.name).exe")
-        }
-    }
+    $archive = Join-Path $inputDir 'dns.tar.zst'
+    cargo nextest archive --manifest-path $manifest --locked --all-features --archive-file $archive `
+        --test windows --test backend_matrix --test dns_lab
+    if ($LASTEXITCODE -ne 0) { throw 'Could not archive the Windows tests' }
+    Copy-Item -LiteralPath $runner, $manifest, (Join-Path $repo '.config/nextest.toml') -Destination $inputDir
     Copy-Item -LiteralPath (Join-Path $repo '.github\scripts\windows-integration.ps1') -Destination $inputDir
     # A fresh sandbox may lack the Visual C++ runtime used by the MSVC target.
     Copy-Item -LiteralPath (Join-Path $env:windir 'System32\vcruntime140.dll') -Destination $inputDir
@@ -33,9 +31,12 @@ try {
     if ((Get-CimInstance Win32_ComputerSystem).Model -ne 'Virtual Machine' -or (Get-NetAdapter)) {
         throw 'Expected a Windows Sandbox with no network adapter'
     }
+    # Nextest extracts the test executables to a private temporary path.
+    # Make the staged VC runtime visible to those executables as well.
+    $env:Path = "C:\osdns-tests;$env:Path"
     $env:OSDNS_LAB_BACKEND = 'disposable-windows'
     $env:OSDNS_ALLOW_SYSTEM_MUTATION = '1'
-    & C:\osdns-tests\windows-integration.ps1 -TestBinaryDirectory C:\osdns-tests -ResolverLab *>&1 |
+    & C:\osdns-tests\windows-integration.ps1 -ArchiveDirectory C:\osdns-tests -ResolverLab *>&1 |
         Out-File -Encoding utf8 -FilePath $log
     $rules = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig'
     if ((Get-NetAdapter) -or (Get-ChildItem -LiteralPath $rules -ErrorAction SilentlyContinue) -or

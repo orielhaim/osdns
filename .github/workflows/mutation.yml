@@ -28,6 +28,8 @@ jobs:
         with:
           shared-key: cargo-mutants
 
+      - uses: taiki-e/install-action@nextest
+
       - uses: taiki-e/install-action@v2.87.7
         with:
           tool: cargo-mutants

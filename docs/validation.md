@@ -6,14 +6,60 @@ mutation gates on a workstation to increase the ordinary test count.
 
 ## Routine checks
 
+Install [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/)
+0.9.145 or newer. The normal development loop is
+`cargo nextest run --workspace --locked`. Use version 0.9.148 or newer for
+[stress runs with fail-fast disabled](https://github.com/nextest-rs/nextest/releases/tag/cargo-nextest-0.9.148)
+so that earlier failures affect the exit code.
+[Nextest leaves doctests to rustdoc](https://nexte.st/docs/listing/).
+CI runs those separately in each feature mode.
+
+```sh
+cargo nextest run --workspace --locked --profile ci
+cargo nextest run --workspace --locked --all-features --profile ci-all
+cargo nextest run --workspace --locked --no-default-features --profile ci-minimal
+cargo test --doc --workspace --locked
+cargo test --doc --workspace --locked --all-features
+cargo test --doc --workspace --locked --no-default-features
+```
+
+[The Nextest profiles](../.config/nextest.toml) keep independent tests
+parallel and put native DNS cases in a single-slot group. A mutex inside a
+test binary cannot protect a different process. On NetBSD 11, the pkgsrc
+0.9.145 runner also failed concurrent launches with `EBADF`, so that target
+uses the serial group for every test. A 30-iteration regression run passed
+with this configuration. No profile automatically retries failures.
+
+CI collects all failures in a run and writes an independent JUnit report
+for each profile to `target/nextest/<profile>/junit.xml`. Ignored tests are
+listed separately. Timeouts flag stuck workers, and a child holding a
+captured output pipe for more than a second fails the test. The lab profile
+also prints successful test output so receiver counts and timings survive.
+[Mutation testing](https://mutants.rs/nextest.html) uses Nextest's normal
+fail-fast behavior.
+
+### Focused checks
+
+```sh
+cargo nextest run --workspace --locked --all-features -E 'binary(=transitions)'
+cargo nextest run --workspace --locked --all-features --stress-count 5 --no-tests fail \
+  -E 'binary(=races) | binary(=transitions) | binary(=watch_storm)'
+cargo nextest show-config test-groups --workspace --locked --all-features
+```
+
+Use [stress runs](https://nexte.st/docs/features/stress-tests/) for
+repeatability and [filtersets](https://nexte.st/docs/filtersets/) to narrow
+the cases. Never enable all ignored tests globally. Some are child entry
+points that deliberately exit with an active lease. The lab selects each
+entry point explicitly and fails when the selection matches nothing.
+
+### Other checks
+
 ```sh
 cargo fmt --all --check
 cargo fmt --manifest-path tools/win32-bindings/Cargo.toml --check
 cargo fmt --manifest-path fuzz/Cargo.toml --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked
-cargo test --locked --no-default-features
-cargo test --locked --all-features
 cargo +1.95.0 check --locked --all-features --all-targets
 RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --all-features
 cargo deny check
@@ -58,10 +104,12 @@ redundant writes.
 
 ### Debian and Openresolv
 
-Run on Linux with Docker, a Rust toolchain, Python 3, iproute2, util-linux,
+Run on Linux with Docker, Rust, Nextest, iproute2, util-linux,
 GNU tar and unprivileged user namespaces. The runner exports a Debian trixie
 image, copies it per case, starts private network, PID and mount namespaces
-and chroots into the copy. Only package acquisition needs external networking.
+and chroots into the copy. It stages the Nextest runner and a
+[prebuilt archive](https://nexte.st/docs/ci-features/archiving/) inside the
+chroot. Only package acquisition needs external networking.
 
 ```sh
 bash tools/dns-lab/linux.sh
@@ -93,30 +141,26 @@ come from the normal source-record protocol.
 ### Linux D-Bus and routing
 
 Use a disposable Linux runner with the systemd-resolved binary and service
-account, dbus-daemon, busctl, NetworkManager, nmcli, iproute2, jq, overlayfs
+account, dbus-daemon, busctl, NetworkManager, nmcli, iproute2, Nextest, overlayfs
 and root permissions for namespaces. An isolated bus, temporary `/run` and
 `/var/lib`, an overlay for `/etc` and dummy links keep changes local. The
 [CI recipe](../.github/workflows/ci.yml) can unpack NetworkManager privately.
 
 ```sh
-build_test() {
-    cargo test --locked --all-features --test "$1" --no-run --message-format=json |
-        jq -r --arg name "$1" 'select(.reason == "compiler-artifact" and .target.name == $name and .executable != null) | .executable'
-}
-matrix=$(build_test backend_matrix)
-lab=$(build_test dns_lab)
-for profile in resolved nm; do
-    sudo bash .github/scripts/linux-dbus-integration.sh "$profile" "$matrix"
-done
-for profile in resolved-transition nm-transition nm-resolved; do
-    sudo bash .github/scripts/linux-dbus-integration.sh "$profile" "$lab"
+runner=$(command -v cargo-nextest)
+archive="$PWD/target/dbus.tar.zst"
+cargo nextest archive --locked --all-features --test backend_matrix --test dns_lab \
+  --archive-file "$archive"
+for profile in resolved nm resolved-transition nm-transition nm-resolved; do
+    sudo bash .github/scripts/linux-dbus-integration.sh "$profile" "$archive" "$runner"
 done
 ```
 
-To repeat a single-service transition with a minimal build, replace
-`--all-features` in `build_test` with `--no-default-features --features systemd-resolved`
-or `--no-default-features --features network-manager`, then run just
-`resolved-transition` or `nm-transition` with the resulting `dns_lab` binary.
+To test a single service, build the archive with
+`--no-default-features --features systemd-resolved` or
+`--no-default-features --features network-manager` in place of
+`--all-features`. Run only the matching service's profiles.
+The combined `nm-resolved` case needs both features.
 
 These exercise profile replacement, bus or daemon loss, renames, cross-backend
 lock exclusion, lower-metric route takeover in both directions, loss and
@@ -127,9 +171,10 @@ checks run independently.
 ### Windows
 
 On a Windows 11 host with the [Windows Sandbox CLI](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-cli),
-run `.\tools\dns-lab\windows.ps1`. The host builds the test binaries.
+run `.\tools\dns-lab\windows.ps1`. The host builds a Nextest archive.
 The runner starts a fresh sandbox without networking, maps the inputs
-read-only and maps a private results directory writable. Inside the guest it
+read-only and maps a private results directory writable. The guest uses the
+staged Nextest executable without installing Rust or mounting the checkout. It
 creates a KM-TEST adapter, verifies IP Helper and NRPT behavior, exercises
 dual-stack resolution, tests abrupt exit and recovers a disabled adapter
 after it returns. It checks for leftover rules, journals and adapters before
@@ -139,8 +184,10 @@ temporary adapter and leaves the runner's uplink alone.
 
 ### FreeBSD and NetBSD
 
-Run as root **inside a disposable guest** with Rust and the system resolvconf.
-The runner backs up resolver state, assigns temporary loopback aliases,
+Run as root **inside a disposable guest** with Rust, Nextest (package
+`nextest` on FreeBSD or `cargo-nextest` on NetBSD) and the system resolvconf.
+The runner captures Cargo and Nextest binary metadata before taking DNS
+offline. It backs up resolver state, assigns temporary loopback aliases,
 exercises native default ordering and changes an unrelated bridge. It also
 measures how long libc keeps selecting a previous receiver. Use one command
 appropriate to the guest.
@@ -152,10 +199,11 @@ OSDNS_ALLOW_SYSTEM_MUTATION=1 OSDNS_LAB_BACKEND=disposable-netbsd sh tools/dns-l
 
 ### macOS
 
-Use a disposable Mac or macOS guest on Apple hardware with Rust, jq, sudo,
+Use a disposable Mac or macOS guest on Apple hardware with Rust, Nextest, sudo,
 port 53 free on the test aliases and controlled DNS. The lab changes the
 system's default resolver. It builds before elevation and removes its
-loopback aliases on exit.
+loopback aliases on exit. Append `--smoke` to exercise the narrower CI
+selection without adding loopback aliases or changing the default resolver.
 
 ```sh
 OSDNS_ALLOW_SYSTEM_MUTATION=1 OSDNS_LAB_BACKEND=disposable-macos bash tools/dns-lab/macos.sh
@@ -182,14 +230,15 @@ preclude assuming a nested guest or controllable Wi-Fi and Ethernet hardware.
 
 These are local results. The CI workflow was linted locally. A test counted
 by the ordinary harness may have a closed mutation gate. Privileged runs
-are listed separately. Counts include doctests where applicable.
+are listed separately. Each ordinary total includes seven doctests.
+The Nextest runs used 0.9.154 on Linux, Windows and FreeBSD and 0.9.145 on NetBSD.
 
 | Target | Ordinary checks | Separate native runs |
 | --- | --- | --- |
-| x86-64 Ubuntu 26.04.1, WSL2 kernel 6.18.58.1 | 352 passed for each of default and all features, 289 with defaults disabled | Ten resolver cases in eight Debian profiles, two service lifecycle cases and three D-Bus transition cases |
-| Windows x64 | 339 passed for each of default and all features, 277 with defaults disabled | Windows Sandbox, 11 native matrix and backend cases plus two resolver and recovery cases |
-| FreeBSD 15.1-RELEASE-p6, Rust 1.98.0 | 305 passed with all features | Ten cases including the native resolver on both a direct file and base Openresolv 3.9.2 |
-| NetBSD 11.0, Rust 1.100.1 | 305 passed with all features | Ten cases including the native resolver on both a direct file and base Openresolv 3.16.3 |
+| x86-64 Ubuntu 26.04.1, WSL2 kernel 6.18.58.1 | 353 passed for each of default and all features, 290 with defaults disabled | Ten resolver cases in eight Debian profiles, two service lifecycle cases and three D-Bus transition cases |
+| Windows x64 | 340 passed for each of default and all features, 277 with defaults disabled | Windows Sandbox, 11 native matrix and backend cases plus two resolver and recovery cases |
+| FreeBSD 15.1-RELEASE-p6, Rust 1.99.1 | 306 passed with all features | Ten cases including the native resolver on both a direct file and base Openresolv 3.9.2 |
+| NetBSD 11.0, Rust 1.100.1 | 306 passed with all features | Ten cases including the native resolver on both a direct file and base Openresolv 3.16.3 |
 | macOS arm64 | Cross-target compilation and Clippy, plus platform-independent policy and table fixtures | No connected Mac was available |
 
 Both BSD guests used private writable QEMU overlays. Both passed Clippy with
@@ -204,7 +253,8 @@ The two README snippets compiled in a separate consumer crate.
 All-target, all-feature Clippy passed on x86-64 Linux, FreeBSD and NetBSD,
 arm64 macOS and Android, and x86, x86-64 and arm64 Windows MSVC. Android is
 a compile-only target without a native backend. Platform checks included
-the macOS-only feature configuration and no-default builds. The three nightly address-sanitized fuzz targets ran 150000 inputs each
+the macOS-only feature configuration and no-default builds. The three
+nightly address-sanitized fuzz targets ran 150000 inputs each
 without a reported crash. The trials cover a bounded set of inputs.
 Dependency checks found no advisories, banned sources or license failures.
 The policy reports multiple transitive versions of `syn`, `windows-link`
@@ -212,7 +262,7 @@ and `windows-sys` as warnings.
 
 ### What reached the receivers
 
-- **Linux files and subscribers.** The final eight-profile run used Debian
+- **Linux files and subscribers.** An eight-profile run during the rewrite used Debian
   classic 1.91+nmu1 and 1.94, Openresolv 3.13.2 and 3.17.4, dnsmasq and
   Unbound. All 1185 ordinary transition lookups succeeded with zero requests
   at unintended receivers. Source modification times remained stable during

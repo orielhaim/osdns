@@ -10,8 +10,8 @@ if [[ ${1:-} == --features ]]; then
     features=(--no-default-features --features "${2:?supply the backend features}")
     shift 2
 fi
-cargo test --locked "${features[@]}" --test dns_lab --no-run --message-format=json >"$work/build.json"
-binary=$(python3 -c 'import json,sys; print(next(m["executable"] for m in map(json.loads,open(sys.argv[1])) if m.get("executable") and m["target"]["name"] == "dns_lab"))' "$work/build.json")
+cargo nextest archive --locked "${features[@]}" --test dns_lab --archive-file "$work/dns.tar.zst"
+runner=$(command -v cargo-nextest)
 docker build -t osdns-lab:040 - < tools/dns-lab/Dockerfile
 container=$(docker create --network none osdns-lab:040 </dev/null | tr -d '\r')
 trap 'docker rm -f "$container" >/dev/null; rm -rf -- "$work"' EXIT
@@ -26,5 +26,5 @@ if [[ ${GITHUB_ACTIONS:-} == true ]] && ! unshare --user --map-root-user --net t
     run=(sudo -n bash)
 fi
 for profile in "${profiles[@]}"; do
-    "${run[@]}" tools/dns-lab/namespace.sh "$work/debian" "$binary" "$profile"
+    "${run[@]}" tools/dns-lab/namespace.sh "$work/debian" "$work/dns.tar.zst" "$profile" "$runner"
 done
