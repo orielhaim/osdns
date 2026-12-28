@@ -355,12 +355,17 @@ fn decode_record(path: &Path, bytes: &[u8]) -> Result<JournalRecord> {
         }
         Error::JournalCorrupt(format!("{}: {error}", path.display()))
     })?;
-    validate_record(path, &record)
-        .map_err(|error| Error::JournalCorrupt(format!("{}: {error}", path.display())))?;
+    let corrupt = |error| Error::JournalCorrupt(format!("{}: {error}", path.display()));
+    validate_claims(&record).map_err(corrupt)?;
+    // Both resolvconf backends can decode the same snapshot format.
+    if !record.backend.is_compiled() {
+        return Err(Error::BackendNotCompiled(record.backend));
+    }
+    validate_snapshots(&record).map_err(corrupt)?;
     Ok(record)
 }
 
-fn validate_record(path: &Path, record: &JournalRecord) -> Result<()> {
+fn validate_claims(record: &JournalRecord) -> Result<()> {
     if record
         .desired
         .nameservers
@@ -374,10 +379,9 @@ fn validate_record(path: &Path, record: &JournalRecord) -> Result<()> {
     crate::manager::validate_owner(&record.owner)
         .map_err(|error| Error::JournalCorrupt(error.to_string()))?;
     if record.phase == Phase::Applied && record.applied.is_none() {
-        return Err(Error::JournalCorrupt(format!(
-            "{}: Applied record has no applied snapshot",
-            path.display()
-        )));
+        return Err(Error::JournalCorrupt(
+            "Applied record has no applied snapshot".into(),
+        ));
     }
     if record.backend != record.before.backend
         || record.backend != record.identity.backend
@@ -387,10 +391,9 @@ fn validate_record(path: &Path, record: &JournalRecord) -> Result<()> {
             snapshot.backend != record.backend || snapshot.resource != record.resource
         })
     {
-        return Err(Error::JournalCorrupt(format!(
-            "{}: record, identity, and snapshots name different resources or backends",
-            path.display()
-        )));
+        return Err(Error::JournalCorrupt(
+            "record, identity, and snapshots name different resources or backends".into(),
+        ));
     }
     let identity_matches = match &record.identity.data {
         IdentityData::Untracked => matches!(
@@ -414,11 +417,15 @@ fn validate_record(path: &Path, record: &JournalRecord) -> Result<()> {
             record.backend == BackendKind::NetworkManager
         }
     };
-    if !identity_matches || !record.backend.is_compiled() {
+    if !identity_matches {
         return Err(Error::JournalCorrupt(
-            "identity does not match a compiled backend".into(),
+            "identity does not match the recorded backend".into(),
         ));
     }
+    Ok(())
+}
+
+fn validate_snapshots(record: &JournalRecord) -> Result<()> {
     for (is_before, snapshot) in
         std::iter::once((true, &record.before)).chain(record.applied.iter().map(|s| (false, s)))
     {

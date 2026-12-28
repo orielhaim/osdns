@@ -405,7 +405,7 @@ fn matrix_systemd_resolved_lifecycle() {
         assert_eq!(manager.snapshot(&scope).unwrap(), before);
         control_dbus(&control, "resolved-use-foreign");
     }
-    assert_dbus_watch(&manager, &resource, &scope, |server| {
+    assert_dbus_watch(&manager, &scope, |server| {
         let status = std::process::Command::new("resolvectl")
             .args(["dns", target.name.to_str().unwrap(), server])
             .status()
@@ -517,7 +517,7 @@ fn matrix_network_manager_lifecycle() {
         stale.restore().unwrap();
         assert_eq!(manager.snapshot(&scope).unwrap(), before);
     }
-    assert_dbus_watch(&manager, &resource, &scope, |server| {
+    assert_dbus_watch(&manager, &scope, |server| {
         let status = std::process::Command::new("nmcli")
             .args(["device", "modify", iface, "ipv4.dns", server])
             .status()
@@ -527,12 +527,7 @@ fn matrix_network_manager_lifecycle() {
 }
 
 #[cfg(target_os = "linux")]
-fn assert_dbus_watch(
-    manager: &osdns::DnsManager,
-    resource: &osdns::ResourceId,
-    scope: &DnsScope,
-    change: impl Fn(&str),
-) {
+fn assert_dbus_watch(manager: &osdns::DnsManager, scope: &DnsScope, change: impl Fn(&str)) {
     let (sender, receiver) = std::sync::mpsc::channel();
     let watch = manager
         .watch(std::sync::Arc::new(move |event| {
@@ -577,6 +572,7 @@ fn assert_dbus_watch(
     assert!(watch.is_active());
     if let Some(control) = std::env::var_os("OSDNS_DBUS_TEST_CONTROL") {
         while receiver.try_recv().is_ok() {}
+        let current_link_change = changed();
         let started = std::time::Instant::now();
         control_dbus(&control, "stop-service");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -589,8 +585,7 @@ fn assert_dbus_watch(
         }
         while let Ok((delivered, event)) = receiver.recv_timeout(Duration::from_millis(250)) {
             assert!(
-                delivered < started
-                    || !matches!(event, osdns::DnsEvent::ResourceChanged { resource: ref found } if found == resource),
+                delivered < started || event != current_link_change,
                 "a missing owner emitted a spurious resource event"
             );
             assert!(std::time::Instant::now() < deadline);

@@ -851,6 +851,16 @@ fn delegated_dns() {
     expect(PUBLIC, &vpn, &[&v6, &base], false);
     assert!(matches!(default.status(), LeaseStatus::Installed(_)));
     assert!(matches!(split.status(), LeaseStatus::Installed(_)));
+    // The upstream file still belongs to resolved and the link settings
+    // survive, but libc bypasses the stub that routes queries by suffix.
+    let select_resolver = |target| command("ln", &["-sfn", target, "/etc/resolv.conf"], None);
+    select_resolver("/run/systemd/resolve/resolv.conf");
+    assert!(!nm.capabilities().unwrap().split_dns.available());
+    assert_eq!(nm.snapshot(&secondary).unwrap(), internal);
+    assert!(matches!(split.status(), LeaseStatus::Degraded(_)));
+    assert!(matches!(default.status(), LeaseStatus::Degraded(_)));
+    select_resolver("/run/systemd/resolve/stub-resolv.conf");
+    assert!(matches!(split.status(), LeaseStatus::Installed(_)));
     transition(&vpn, &[&base, &v6], PUBLIC, || split.restore().unwrap());
     assert_eq!(nm.snapshot(&secondary).unwrap(), original_secondary);
     while !resolved

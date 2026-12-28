@@ -533,7 +533,13 @@ impl Backend for NetworkManager {
         resource: &ResourceId,
         plan: &NormalizedConfig,
     ) -> Result<crate::Verification> {
-        self.current_capabilities()?;
+        let caps = self.current_capabilities()?;
+        if !plan.routing_domains.is_empty() && !caps.split_dns.available() {
+            return Err(Error::ActivationFailed {
+                resource: resource.clone(),
+                detail: "NetworkManager no longer has an active split DNS resolver".into(),
+            });
+        }
         if self.dns_mode == "systemd-resolved" {
             use std::time::{Duration, Instant};
             let index = link::index(resource)? as i32;

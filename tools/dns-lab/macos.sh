@@ -13,7 +13,7 @@ if (( $# > 1 )) || [[ $# == 1 && ${1:-} != --smoke ]]; then
 fi
 v4=(192.0.2.53 198.51.100.53 203.0.113.53)
 v6=2001:db8::53
-if [[ ${1:-} != --smoke ]] && ifconfig -a | grep -Eq 'inet (192\.0\.2|198\.51\.100|203\.0\.113)\.53 |inet6 2001:db8::53[ %]'; then
+if [[ ${1:-} != --smoke ]] && ifconfig -a | grep -E 'inet (192\.0\.2|198\.51\.100|203\.0\.113)\.53 |inet6 2001:db8::53[ %]' >/dev/null; then
     echo 'Refusing to reuse an existing resolver address' >&2
     exit 2
 fi

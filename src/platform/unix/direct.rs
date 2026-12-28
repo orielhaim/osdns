@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use super::detect::{self, MAX_CONFIG_BYTES, ResolvConfState};
+use super::stamp::FileStamp;
 use crate::capability::{BackendKind, Capabilities, ResourceBinding};
 use crate::config::{DnsConfig, DnsScope};
 use crate::error::{Error, Result};
@@ -30,8 +32,6 @@ fn overlay(current: &[u8], plan: &NormalizedConfig) -> Vec<u8> {
     }
     bytes
 }
-
-use super::stamp::FileStamp;
 
 pub(crate) trait DirectPolicy: Send + Sync {
     fn check_usable(&self, path: &Path) -> Result<()>;
@@ -162,9 +162,9 @@ impl DirectResolvConf {
         let metadata = self.policy.metadata(&file)?;
         let mut content = Vec::new();
         Read::by_ref(&mut file)
-            .take(16 * 1024 * 1024 + 1)
+            .take(MAX_CONFIG_BYTES as u64 + 1)
             .read_to_end(&mut content)?;
-        if content.len() > 16 * 1024 * 1024 {
+        if content.len() > MAX_CONFIG_BYTES {
             return Err(Error::unsupported(
                 self.kind(),
                 "resolver configuration exceeds the storage budget",
@@ -189,21 +189,16 @@ impl DirectResolvConf {
         })
     }
 
-    fn apply_snapshot(
-        &self,
-        current: &DirectSnapshot,
-        plan: &NormalizedConfig,
-    ) -> Result<DirectSnapshot> {
-        let desired = overlay(current.content.as_deref().unwrap_or_default(), plan);
-        let published = self.write_content(&desired, current, false, current)?;
+    fn apply_snapshot(&self, current: &DirectSnapshot, desired: &[u8]) -> Result<DirectSnapshot> {
+        let published = self.write_content(desired, current, false, current)?;
         let observed = self.read_current()?;
         let preserved = observed.stamp == Some(FileStamp::from(&published.metadata()?))
-            && observed.content.as_deref() == Some(desired.as_slice())
+            && observed.content.as_deref() == Some(desired)
             && self
                 .policy
                 .mutation_metadata_preserved(current.metadata.as_ref(), observed.metadata.as_ref());
         if !preserved {
-            let detail = if observed.content.as_deref() == Some(desired.as_slice()) {
+            let detail = if observed.content.as_deref() == Some(desired) {
                 "resolv.conf metadata changed before write verification completed"
             } else {
                 "resolv.conf changed before write verification completed"
@@ -354,10 +349,24 @@ impl Backend for DirectResolvConf {
             }
             let expected = Self::from_platform(expected)?;
             self.verify_expected(expected)?;
-            Ok(expected)
+            let desired = overlay(expected.content.as_deref().unwrap_or_default(), plan);
+            if desired.len() > MAX_CONFIG_BYTES {
+                return Err(Error::unsupported(
+                    self.kind(),
+                    "resolver configuration exceeds the storage budget",
+                ));
+            }
+            // Removing directives can move a preserved ownership marker into the header.
+            if detect::classify_parts(None, Some(&desired)) != ResolvConfState::Unmanaged {
+                return Err(Error::unsupported(
+                    self.kind(),
+                    "the resulting resolver configuration would appear managed by another service",
+                ));
+            }
+            Ok((expected, desired))
         })();
         match preparation {
-            Ok(expected) => match self.apply_snapshot(expected, plan) {
+            Ok((expected, desired)) => match self.apply_snapshot(expected, &desired) {
                 Ok(snapshot) => crate::platform::MutationAttempt::Performed {
                     produced: Some(self.to_platform(snapshot)),
                 },
@@ -574,14 +583,10 @@ mod tests {
         assert_eq!(applied, overlay(&applied, &plan));
     }
 
-    #[test]
-    fn metadata_mismatch_after_commit_is_indeterminate() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("resolv.conf");
-        std::fs::write(&path, b"nameserver 192.0.2.10\n").unwrap();
+    fn apply_to_file(path: &Path) -> MutationAttempt {
         let resource = ResourceId::new("unix:resolv-conf").unwrap();
         let backend = DirectResolvConf::new(
-            path.clone(),
+            path.to_owned(),
             Box::new(MetadataChangingPolicy {
                 resource: resource.clone(),
                 mode: Mutex::new(0o100644),
@@ -591,13 +596,38 @@ mod tests {
             nameservers: vec!["192.0.2.20".parse().unwrap()],
             ..NormalizedConfig::default()
         };
+        let current = backend.observe(&resource).unwrap();
+        backend.apply_bound(&current.identity, &current.snapshot, &plan)
+    }
 
-        let current = backend.read_current().unwrap();
-        let error = backend.apply_snapshot(&current, &plan).unwrap_err();
-        assert!(matches!(&error, Error::ResourcePlatform { .. }));
+    #[rstest::rstest]
+    #[case::size_limit(vec![b'#'; MAX_CONFIG_BYTES])]
+    #[case::owner_marker(b"nameserver 192.0.2.1\nsearch old.test\n#\n#\n#\n# Do not edit\n".to_vec())]
+    fn unreadable_overlay_is_rejected_before_publication(#[case] original: Vec<u8>) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resolv.conf");
+        std::fs::write(&path, &original).unwrap();
+        assert_eq!(detect::classify(&path), ResolvConfState::Unmanaged);
         assert!(matches!(
-            MutationAttempt::from_apply_result(Err(error)),
-            MutationAttempt::Indeterminate { .. }
+            apply_to_file(&path),
+            MutationAttempt::Rejected {
+                error: Error::Unsupported { .. }
+            }
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn metadata_mismatch_after_commit_is_indeterminate() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resolv.conf");
+        std::fs::write(&path, b"nameserver 192.0.2.10\n").unwrap();
+        assert!(matches!(
+            apply_to_file(&path),
+            MutationAttempt::Indeterminate {
+                error: Error::ResourcePlatform { .. },
+                ..
+            }
         ));
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),

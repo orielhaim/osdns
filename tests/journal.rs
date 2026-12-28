@@ -118,6 +118,38 @@ fn oversized_record_is_rejected_before_parsing_or_mutation() {
     );
 }
 
+#[rstest]
+#[case(osdns::BackendKind::Openresolv)]
+#[case(osdns::BackendKind::DebianResolvconf)]
+fn shared_resolvconf_payload_requires_the_recorded_backend(#[case] backend: osdns::BackendKind) {
+    let owner = "io.osdns.test";
+    let key = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, owner.as_bytes());
+    let lease = uuid::Uuid::new_v4();
+    let resource = format!(
+        "{}:{backend}:tun0.osdns-{}-{}",
+        std::env::consts::OS,
+        key.simple(),
+        lease.simple()
+    );
+    let mut record = json!({
+        "schema_version": 5, "owner": owner, "lease_id": lease, "phase": "Prepared",
+        "resource": resource, "backend": backend,
+        "identity": { "backend": backend, "resource": resource, "data": "untracked" },
+        "before": { "backend": backend, "resource": resource, "data": { "resolvconf": { "source": null } } },
+        "desired": { "preference": "Preferred", "nameservers": ["192.0.2.1"], "search_domains": [], "routing_domains": [] }
+    });
+    let decode = |record: &serde_json::Value| {
+        osdns::testing::decode_journal_for_fuzzing(&serde_json::to_vec(record).unwrap())
+    };
+    if backend.is_compiled() {
+        decode(&record).unwrap();
+        record["lease_id"] = json!(uuid::Uuid::new_v4());
+        assert!(matches!(decode(&record), Err(Error::JournalCorrupt(_))));
+    } else {
+        assert!(matches!(decode(&record), Err(Error::BackendNotCompiled(kind)) if kind == backend));
+    }
+}
+
 #[test]
 fn another_application_owner_cannot_recover_or_abandon_a_journal() {
     let fixture = new_fixture("journal-owner");
