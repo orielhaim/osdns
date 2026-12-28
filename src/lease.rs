@@ -4,507 +4,820 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use uuid::Uuid;
 
-use crate::config::{DnsConfig, validate_against};
+use crate::config::{DnsConfig, DnsScope, InterfaceSelector};
 use crate::error::{ConflictReason, Error, Result};
-use crate::journal::JournalRecord;
 use crate::manager::Inner;
 use crate::ownership::{ResourceId, ResourceLock};
-use crate::platform::ResourceStatus;
+use crate::platform::{NativeSession, Plan, ResourceStatus};
+use crate::transaction::{LiveRecord, LiveState, transaction_error};
 
-/// Shared transaction intent and its authoritative runtime lifecycle.
-/// `record` is the schema-4 publication payload, not proof of publication.
-/// `state` controls whether it is safe to finalize, compensate, or mutate.
-pub(crate) struct LiveRecord {
-    pub(crate) record: JournalRecord,
-    pub(crate) state: LiveState,
+/// A point-in-time observation. Even verified resolver configuration does not
+/// prove which server received a query or guarantee traffic isolation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LeaseStatus {
+    /// The owned resources still express the intent, with this level of evidence.
+    Installed(crate::Verification),
+    /// A different actor changed an owned resource.
+    Conflict(ResourceId),
+    /// The policy is ineffective, the target moved, or cleanup is outstanding.
+    Degraded(String),
+    /// Ownership, observation or the outcome of a write could not be established.
+    Indeterminate(String),
 }
 
-/// Runtime progress is separate from the last journal intent. Only `Committed`
-/// permits callers to interpret `record.applied` as a verified active overlay.
-#[derive(Clone)]
-pub(crate) enum LiveState {
-    /// Applied publication completed durably.
-    Committed,
-    /// Durable intent with no outstanding native mutation. Enforce may replace
-    /// it with a new durable intent without claiming ownership of current state.
-    Unmutated,
-    /// A native attempt started without a verified active overlay. This is
-    /// conservative until its outcome or ownership is established.
-    Prepared,
-    /// Desired state was verified; Applied publication remains outstanding.
-    Verified(crate::platform::VerifiedMutation),
-    /// Resolve native residue against its actual evidence and rollback target.
-    Compensating {
-        pending: crate::manager::PendingRollback,
-        resume: Box<JournalRecord>,
-    },
-    /// Publish `record` before interpreting or advancing the enclosed state.
-    Repair(Box<LiveState>),
+pub(crate) enum Binding {
+    Session(Box<dyn NativeSession>),
+    Journaled(Journaled),
 }
 
-impl LiveRecord {
-    pub(crate) fn applied(&self) -> Option<&crate::platform::PlatformSnapshot> {
-        match self.state {
-            LiveState::Committed => self.record.applied.as_ref(),
-            _ => None,
+#[derive(Default)]
+pub(crate) struct Journaled {
+    pinned_guid: Option<Uuid>,
+    pub(crate) records: Vec<LiveRecord>,
+    // Displaced records remain locked until their cleanup can be verified.
+    retiring: Vec<LiveRecord>,
+    locks: Vec<ResourceLock>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Active,
+    Updating,
+    Restoring,
+    Abandoning,
+    Ended,
+}
+
+pub(crate) struct LiveLease {
+    pub(crate) id: Uuid,
+    pub(crate) intent: DnsConfig,
+    pub(crate) binding: Binding,
+    pub(crate) phase: Phase,
+    pub(crate) observing: bool,
+}
+
+pub(crate) type SharedLease = Arc<Mutex<LiveLease>>;
+
+impl LiveLease {
+    pub(crate) fn resources(&self) -> Vec<ResourceId> {
+        match &self.binding {
+            Binding::Session(session) => session.resources().to_vec(),
+            Binding::Journaled(state) => state
+                .records
+                .iter()
+                .chain(&state.retiring)
+                .map(|r| r.record.resource.clone())
+                .collect(),
         }
+    }
+
+    fn diagnostic_id(&self) -> ResourceId {
+        let resource = match &self.binding {
+            Binding::Session(session) => session.resources().first(),
+            Binding::Journaled(state) => state
+                .records
+                .first()
+                .or(state.retiring.first())
+                .map(|entry| &entry.record.resource),
+        };
+        resource.cloned().unwrap_or_else(|| {
+            ResourceId::new(format!("lease:{}", self.id.simple())).expect("canonical lease ID")
+        })
+    }
+
+    pub(crate) fn contains(&self, id: &ResourceId) -> bool {
+        match &self.binding {
+            Binding::Session(session) => session.resources().contains(id),
+            Binding::Journaled(state) => state
+                .records
+                .iter()
+                .chain(&state.retiring)
+                .any(|entry| &entry.record.resource == id),
+        }
+    }
+
+    pub(crate) fn follows_topology(&self) -> bool {
+        matches!(
+            self.intent.scope(),
+            DnsScope::Interface(InterfaceSelector::Default | InterfaceSelector::Name(_))
+        )
+    }
+
+    pub(crate) fn transition(
+        &mut self,
+        inner: &Inner,
+        shared: &SharedLease,
+        intent: &DnsConfig,
+        automatic: bool,
+    ) -> Result<bool> {
+        let plan = match inner.backend.plan(intent, self.id) {
+            Ok(plan) => plan,
+            Err(error) => {
+                // Preserve the more precise incarnation error if a formerly
+                // pinned numeric selector can no longer be resolved.
+                if matches!(
+                    intent.scope(),
+                    DnsScope::Interface(InterfaceSelector::Index(_))
+                ) && intent.scope() == self.intent.scope()
+                    && let Binding::Journaled(state) = &self.binding
+                {
+                    for entry in &state.records {
+                        replacement(inner, entry, false)?;
+                    }
+                }
+                return Err(error);
+            }
+        };
+        match (&mut self.binding, plan) {
+            (Binding::Session(session), Plan::Session) => {
+                if automatic {
+                    session.reconcile()?;
+                    return Ok(false);
+                }
+                let old = session.resources().to_vec();
+                session.update(&intent.policy)?;
+                for id in &old {
+                    if !session.resources().contains(id) {
+                        inner.unregister_active(id);
+                    }
+                }
+                for id in session.resources() {
+                    if !old.contains(id) {
+                        inner.register_active(id, shared);
+                    }
+                }
+                self.intent.clone_from(intent);
+                Ok(old != session.resources())
+            }
+            (
+                Binding::Journaled(state),
+                Plan::Persistent {
+                    resources: wanted,
+                    pinned_guid,
+                },
+            ) => {
+                validate_targets(&wanted)?;
+                if intent.scope() == self.intent.scope() && state.pinned_guid != pinned_guid {
+                    return Err(Error::ResourceIdentity {
+                        backend: inner.backend.kind(),
+                        resource: self.diagnostic_id(),
+                        message: "the pinned interface index now resolves to another GUID".into(),
+                    });
+                }
+                let transition =
+                    state.transition(inner, shared, self.id, intent, &wanted, automatic)?;
+                state.pinned_guid = pinned_guid;
+                self.intent.clone_from(intent);
+                if transition.changed {
+                    inner.rescan_enforce();
+                }
+                if !transition.pending.is_empty() {
+                    return Err(Error::UpdatePending {
+                        failures: transition.pending,
+                    });
+                }
+                Ok(transition.changed)
+            }
+            _ => Err(Error::unsupported(
+                inner.backend.kind(),
+                "switching between native session and shared settings requires a separate lease",
+            )),
+        }
+    }
+
+    fn inspect(&self, inner: &Inner) -> Result<LeaseStatus> {
+        if self.phase != Phase::Active {
+            return Ok(LeaseStatus::Indeterminate(
+                "lease is ending or interrupted".into(),
+            ));
+        }
+        let mut verification = crate::Verification::Configuration;
+        match &self.binding {
+            Binding::Session(session) => verification = session.verify()?,
+            Binding::Journaled(state) => {
+                if state.records.iter().any(|e| {
+                    matches!(
+                        e.state,
+                        LiveState::Verified(_)
+                            | LiveState::Repair(_)
+                            | LiveState::Compensating { .. }
+                    )
+                }) {
+                    return Ok(LeaseStatus::Indeterminate(
+                        "publication or compensation is pending".into(),
+                    ));
+                }
+                if !state.retiring.is_empty() {
+                    return Ok(LeaseStatus::Degraded(
+                        "cleanup of displaced resources is pending".into(),
+                    ));
+                }
+                if (self.follows_topology() || state.pinned_guid.is_some())
+                    && let Plan::Persistent {
+                        resources,
+                        pinned_guid,
+                    } = inner.backend.plan(&self.intent, self.id)?
+                    && (pinned_guid != state.pinned_guid || resources != self.resources())
+                {
+                    return Ok(LeaseStatus::Degraded("the logical target moved".into()));
+                }
+                for entry in &state.records {
+                    let record = &entry.record;
+                    if matches!(entry.state, LiveState::Expired) {
+                        return Ok(LeaseStatus::Degraded(format!(
+                            "{} needs a replacement incarnation",
+                            record.resource
+                        )));
+                    }
+                    let Some(applied) = entry.applied() else {
+                        return Ok(LeaseStatus::Indeterminate(format!(
+                            "{} has pending journal or compensation work",
+                            record.resource
+                        )));
+                    };
+                    match inner.backend.resource_status(&record.identity)? {
+                        ResourceStatus::Same => {}
+                        ResourceStatus::Ambiguous => {
+                            return Ok(LeaseStatus::Indeterminate(format!(
+                                "cannot prove the incarnation of {}",
+                                record.resource
+                            )));
+                        }
+                        _ => {
+                            return Ok(LeaseStatus::Degraded(format!(
+                                "{} changed incarnation",
+                                record.resource
+                            )));
+                        }
+                    }
+                    let current = inner.backend.readback(&record.resource)?;
+                    if !inner.backend.owns_current(applied, &current) {
+                        return Ok(LeaseStatus::Conflict(record.resource.clone()));
+                    }
+                    if !inner.backend.matches_desired(&current, &self.intent.policy) {
+                        return Ok(LeaseStatus::Degraded(format!(
+                            "{} does not express the current intent",
+                            record.resource
+                        )));
+                    }
+                    verification = inner
+                        .backend
+                        .activation(&record.resource, &self.intent.policy)?;
+                }
+            }
+        }
+        Ok(LeaseStatus::Installed(verification))
     }
 }
 
-/// The live state of a [`Lease`]: shared journal records plus the
-/// inter-process locks held until the lease ends. `None` (the `Mutex` in
-/// [`Lease`] holding nothing) means the lease already ended.
-pub(crate) struct LiveLease {
-    live: Vec<Arc<Mutex<LiveRecord>>>,
-    _locks: Vec<ResourceLock>,
-    phase: LeasePhase,
+fn validate_targets(resources: &[ResourceId]) -> Result<()> {
+    if resources.is_empty()
+        || resources
+            .iter()
+            .enumerate()
+            .any(|(i, id)| resources[..i].contains(id))
+    {
+        return Err(Error::invalid_config(
+            "a native plan must have distinct nonempty targets",
+        ));
+    }
+    Ok(())
 }
 
-enum LeasePhase {
-    Active,
-    Restoring,
-    Abandoning,
+struct Transition {
+    changed: bool,
+    pending: Vec<Error>,
 }
 
-/// Exclusive, transactional ownership over DNS state.
-///
-/// A lease is created by [`DnsManager::apply`](crate::DnsManager::apply),
-/// cannot be cloned, and holds the exclusive inter-process resource locks for
-/// its lifetime. It is `Send + Sync` but not `Clone`; move it to the scope
-/// that owns the DNS state. A single lease may span several resources (for
-/// example a primary network service plus one scoped resolver file per
-/// routing domain); every resource has its own journal record and its own
-/// compare-before-restore decision.
-///
-/// Explicit [`Lease::restore`] is the canonical way to end a lease; dropping
-/// attempts a best-effort restore, but correctness must never depend on
-/// `Drop` (a crashed process leaves its journal for
-/// [`DnsManager::recover_stale`](crate::DnsManager::recover_stale)).
-///
-/// Restore is compare-before-restore per resource: the current state of a
-/// resource is only overwritten when it still matches the state this lease
-/// applied (or the original state, in which case nothing needs to happen).
-/// Otherwise [`Error::ExternalModification`] is returned for that resource
-/// and nothing is mutated there.
-///
-/// Under [`ConflictPolicy::Enforce`](crate::ConflictPolicy::Enforce) the
-/// manager's internal observation reconciles externally modified resources
-/// automatically by rebasing onto the external state and reapplying this
-/// lease's desired overlay; restore afterwards returns to that external
-/// base instead of the pre-lease state. No public watch subscription is
-/// required.
-///
-/// # Example
-///
-/// ```no_run
-/// # use osdns::{DnsConfig, DnsManager, DnsScope, InterfaceSelector};
-/// # fn main() -> osdns::Result<()> {
-/// # let manager = DnsManager::builder().owner("io.example.agent").build()?;
-/// # let config = DnsConfig::builder(DnsScope::Interface(InterfaceSelector::Default))
-/// #     .nameserver("127.0.0.1".parse().unwrap()).build()?;
-/// let lease = manager.apply(&config)?;
-/// // ... hold the lease while the configuration is needed ...
-/// lease.restore()?;
-/// # Ok(())
-/// # }
-/// ```
+fn replacement(inner: &Inner, entry: &LiveRecord, follow: bool) -> Result<bool> {
+    let record = &entry.record;
+    let status = if matches!(entry.state, LiveState::Expired) {
+        ResourceStatus::Gone
+    } else {
+        inner.backend.resource_status(&record.identity)?
+    };
+    match status {
+        ResourceStatus::Same => Ok(false),
+        ResourceStatus::Gone | ResourceStatus::Replaced if follow => Ok(true),
+        ResourceStatus::Gone => Err(Error::ResourceGone {
+            backend: inner.backend.kind(),
+            resource: record.resource.clone(),
+            message: "the leased native incarnation disappeared".into(),
+        }),
+        status => Err(Error::ResourceIdentity {
+            backend: inner.backend.kind(),
+            resource: record.resource.clone(),
+            message: format!("the leased resource is {status:?}"),
+        }),
+    }
+}
+
+impl Journaled {
+    pub(crate) fn is_retiring(&self, resource: &ResourceId) -> bool {
+        self.retiring
+            .iter()
+            .any(|entry| &entry.record.resource == resource)
+    }
+
+    fn finish(&mut self, inner: &Inner) -> Result<()> {
+        // Do not withdraw previous targets until the replacement has verified
+        // and its evidence is safely published.
+        for entry in &mut self.records {
+            if !matches!(entry.state, LiveState::Committed) {
+                inner.resolve_live(entry, None)?;
+            }
+        }
+        self.retire(inner)
+    }
+
+    pub(crate) fn retire(&mut self, inner: &Inner) -> Result<()> {
+        if self.retiring.is_empty() {
+            return Ok(());
+        }
+        if self
+            .records
+            .iter()
+            .any(|entry| !matches!(entry.state, LiveState::Committed))
+        {
+            return Err(Error::IndeterminateMutation {
+                backend: inner.backend.kind(),
+                message: "replacement DNS evidence is pending".into(),
+            });
+        }
+        let mut failures = Vec::new();
+        self.retiring
+            .retain_mut(|entry| match inner.restore_live_state(entry) {
+                Ok(()) => {
+                    let resource = &entry.record.resource;
+                    inner.unregister_active(resource);
+                    self.locks.retain(|lock| lock.resource() != resource);
+                    false
+                }
+                Err(error) => {
+                    failures.push(error);
+                    true
+                }
+            });
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::CleanupPending { failures })
+        }
+    }
+
+    /// Make-before-break. Never wait for a second lease's lock while holding
+    /// our own, so two applications exchanging default routes cannot deadlock.
+    fn transition(
+        &mut self,
+        inner: &Inner,
+        shared: &SharedLease,
+        id: Uuid,
+        intent: &DnsConfig,
+        wanted: &[ResourceId],
+        automatic: bool,
+    ) -> Result<Transition> {
+        if wanted.iter().any(|id| self.is_retiring(id)) {
+            self.finish(inner)?;
+        }
+        let follow = automatic
+            && !matches!(
+                intent.scope(),
+                DnsScope::Interface(InterfaceSelector::Index(_))
+            );
+        let mut replaced = Vec::new();
+        for entry in &self.records {
+            if wanted.contains(&entry.record.resource) && replacement(inner, entry, follow)? {
+                replaced.push(entry.record.resource.clone());
+            }
+        }
+        let mut additions = Vec::new();
+        let mut acquired = Vec::new();
+        for resource in wanted {
+            if replaced.contains(resource) {
+                // Reuse our existing selector lock for this new incarnation.
+                additions.push(resource.clone());
+            } else if !self.records.iter().any(|r| &r.record.resource == resource) {
+                acquired.push(inner.locks.try_acquire(resource)?.ok_or_else(|| {
+                    Error::Conflict {
+                        resource: resource.clone(),
+                        reason: ConflictReason::ResourceOccupied {
+                            detail: "replacement DNS target is already leased".into(),
+                        },
+                    }
+                })?);
+                additions.push(resource.clone());
+            }
+        }
+        let changed = !additions.is_empty() || self.records.len() != wanted.len();
+        if !changed && automatic {
+            return Ok(Transition {
+                changed,
+                pending: Vec::new(),
+            });
+        }
+        if automatic {
+            inner.validate(intent)?;
+        }
+        // The live kernel handle established that this incarnation is gone.
+        // Deserializing a journal would lose that evidence. Retire it once,
+        // under the same selector lock, before preparing the next attempt.
+        for entry in &mut self.records {
+            if replaced.contains(&entry.record.resource)
+                && !matches!(entry.state, LiveState::Expired)
+            {
+                inner
+                    .journal
+                    .remove(&entry.record.lease_id, &entry.record.resource)?;
+                entry.state = LiveState::Expired;
+            }
+        }
+        let (mut installed, mut pending) = if additions.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let prepared = inner.install(id, &additions, &intent.policy)?;
+            (prepared.records, prepared.pending)
+        };
+        let mut retained = self
+            .records
+            .iter_mut()
+            .filter(|r| {
+                wanted.contains(&r.record.resource) && !replaced.contains(&r.record.resource)
+            })
+            .collect::<Vec<_>>();
+        let result = if automatic || retained.is_empty() {
+            Ok(Vec::new())
+        } else {
+            inner.transact_update(&mut retained, &intent.policy)
+        };
+        let retained_pending = result.map_err(|error| {
+            let mut cleanup = Vec::new();
+            for mut entry in installed.drain(..).rev() {
+                if let Err(err) = inner.restore_live_state(&mut entry) {
+                    cleanup.push(err);
+                    inner.register_active(&entry.record.resource, shared);
+                    self.retiring.push(entry);
+                }
+            }
+            self.locks.extend(acquired.drain(..).filter(|lock| {
+                self.retiring
+                    .iter()
+                    .any(|e| &e.record.resource == lock.resource())
+            }));
+            transaction_error(error, cleanup)
+        })?;
+        pending.extend(retained_pending);
+        if !changed {
+            return Ok(Transition { changed, pending });
+        }
+        self.locks.extend(acquired);
+        for entry in self.records.drain(..) {
+            if replaced.contains(&entry.record.resource) {
+                continue;
+            }
+            if wanted.contains(&entry.record.resource) {
+                installed.push(entry);
+            } else {
+                self.retiring.push(entry);
+            }
+        }
+        installed.sort_by_key(|e| wanted.iter().position(|r| r == &e.record.resource));
+        self.records = installed;
+        for resource in &additions {
+            inner.register_active(resource, shared);
+        }
+        Ok(Transition { changed, pending })
+    }
+}
+
+/// A live DNS intent. Native resources may change as the OS topology changes.
+/// Call [`Lease::restore`] to observe cleanup errors. Drop is best effort.
+#[must_use = "dropping the lease immediately releases its DNS configuration"]
 pub struct Lease {
     inner: Arc<Inner>,
-    resources: Vec<ResourceId>,
+    state: SharedLease,
     lease_id: Uuid,
     is_noop: bool,
-    state: Mutex<Option<LiveLease>>,
 }
 
 impl Lease {
-    /// Creates a lease owning `records` under `lease_id`. `was_noop`
-    /// records whether the apply was a semantic no-op (desired already in
-    /// effect, so `applied == before` and nothing was mutated); the lease
-    /// is enforceable either way.
-    pub(crate) fn new_owned(
+    pub(crate) fn acquire(
         inner: Arc<Inner>,
-        lease_id: Uuid,
-        records: Vec<LiveRecord>,
-        locks: Vec<ResourceLock>,
-        was_noop: bool,
-    ) -> Self {
-        let mut resources = Vec::with_capacity(records.len());
-        let mut live = Vec::with_capacity(records.len());
-        for record in records {
-            resources.push(record.record.resource.clone());
-            let shared = Arc::new(Mutex::new(record));
-            inner.register_active(Arc::clone(&shared));
-            live.push(shared);
+        id: Uuid,
+        intent: &DnsConfig,
+        plan: Plan,
+    ) -> Result<Self> {
+        let (binding, is_noop) = match plan {
+            Plan::Session => {
+                inner.journal.check_existing()?;
+                (
+                    Binding::Session(inner.backend.open_session(id, intent)?),
+                    false,
+                )
+            }
+            Plan::Persistent {
+                resources,
+                pinned_guid,
+            } => {
+                validate_targets(&resources)?;
+                let locks = inner.locks.acquire_all(&resources)?;
+                let prepared = inner.install(id, &resources, &intent.policy)?;
+                (
+                    Binding::Journaled(Journaled {
+                        pinned_guid,
+                        records: prepared.records,
+                        locks,
+                        retiring: Vec::new(),
+                    }),
+                    prepared.was_noop,
+                )
+            }
+        };
+        let state = Arc::new(Mutex::new(LiveLease {
+            id,
+            intent: intent.clone(),
+            binding,
+            phase: Phase::Active,
+            observing: false,
+        }));
+        for resource in state.lock().resources() {
+            inner.register_active(&resource, &state);
         }
-        Self {
+        Ok(Self {
             inner,
-            resources,
-            lease_id,
-            is_noop: was_noop,
-            state: Mutex::new(Some(LiveLease {
-                live,
-                _locks: locks,
-                phase: LeasePhase::Active,
-            })),
-        }
+            state,
+            lease_id: id,
+            is_noop,
+        })
     }
 
-    /// Resources with unfinished native compensation or journal publication.
-    /// Pending state blocks new mutations until it is resolved. A crash may lose
-    /// volatile evidence, leaving conservative recovery unable to restore it.
-    /// Updates and restores retry resolution; Enforce retries automatically.
-    pub fn pending_durability(&self) -> Vec<ResourceId> {
+    pub(crate) fn observing(&self) {
+        self.state.lock().observing = true;
+    }
+
+    /// Current native targets, including displaced resources awaiting cleanup.
+    pub fn resources(&self) -> Vec<ResourceId> {
+        self.state.lock().resources()
+    }
+
+    /// Current ownership of one of [this lease's resources](Self::resources).
+    /// A mixed policy can, for example, own routing rules and share adapter settings.
+    pub fn ownership(&self, resource: &ResourceId) -> Option<crate::Ownership> {
         let state = self.state.lock();
-        let mut resources = state
-            .as_ref()
-            .into_iter()
-            .flat_map(|state| &state.live)
-            .filter_map(|entry| {
-                let live = entry.lock();
-                (!matches!(live.state, LiveState::Committed)).then(|| live.record.resource.clone())
-            })
-            .collect::<Vec<_>>();
-        resources.sort();
-        resources
+        if !state.contains(resource) {
+            return None;
+        }
+        Some(match &state.binding {
+            Binding::Session(_) => crate::Ownership::Session,
+            Binding::Journaled(_) => self.inner.backend.ownership(resource),
+        })
     }
 
-    /// The original resource set, fixed at apply time. After a partial restore,
-    /// only the unresolved resources remain owned.
-    pub fn resources(&self) -> &[ResourceId] {
-        &self.resources
-    }
-
-    /// The journal lease id shared by every record this lease owns.
+    /// Stable ID that survives updates and changes of native target.
     pub fn lease_id(&self) -> Uuid {
         self.lease_id
     }
 
-    /// Whether the apply was a semantic no-op (the desired state was
-    /// already in effect at apply time). A no-op lease is still a fully
-    /// owned, enforceable lease: it holds locks, journal records, and
-    /// active reconciliation state. Restore on a no-op lease clears the
-    /// journal without touching the system unless external changes arrived
-    /// (rebased or conflicting) in the meantime.
+    /// Whether initial installation required no native mutation.
     pub fn is_noop(&self) -> bool {
         self.is_noop
     }
 
-    /// Transactionally moves this lease to a new desired configuration.
-    ///
-    /// The update is one logical transaction across every owned resource:
-    /// successful updates move every resource to the new configuration.
-    /// Failures attempt rollback to each immediately previous applied state.
-    /// If rollback also fails, [`Error::TransactionFailed`] retains the failure
-    /// details and the lease tracks the state that remains owned.
-    /// The original `before` snapshots are
-    /// preserved, so a later [`Lease::restore`] still returns the machine to
-    /// the pre-lease state (or to the rebased external base under
-    /// [`ConflictPolicy::Enforce`](crate::ConflictPolicy::Enforce)).
-    /// When any resource was externally modified,
-    /// [`Error::ExternalModification`] is returned and nothing is mutated.
-    /// The target resource set must be identical; a valid configuration that
-    /// resolves to different resources fails with
-    /// [`Error::UpdateRequiresRebind`]: restore or abandon this lease and
-    /// apply fresh.
-    /// Once restoration has started, updates are rejected even if only some
-    /// resources were restored. Retry restore or abandon the remaining state.
+    /// The last accepted intent, independent of the current native resources.
+    pub fn intent(&self) -> DnsConfig {
+        self.state.lock().intent.clone()
+    }
+
+    /// Checks ownership, configuration and observable resolver activation now.
+    pub fn status(&self) -> LeaseStatus {
+        match self.state.lock().inspect(&self.inner) {
+            Ok(status) => status,
+            Err(
+                Error::ExternalModification { resource, .. }
+                | Error::Conflict {
+                    resource,
+                    reason: ConflictReason::ResourceOccupied { .. },
+                },
+            ) => LeaseStatus::Conflict(resource),
+            Err(Error::ActivationFailed { detail, .. }) => LeaseStatus::Degraded(detail),
+            Err(error) => LeaseStatus::Indeterminate(error.to_string()),
+        }
+    }
+
+    /// Later registrations can affect precedence without touching an earlier
+    /// source. A batch succeeds only if all its policies still coexist.
+    pub(crate) fn check_installed(&self) -> Result<()> {
+        let state = self.state.lock();
+        match state.inspect(&self.inner)? {
+            LeaseStatus::Installed(_) => Ok(()),
+            LeaseStatus::Conflict(resource) => Err(Error::ExternalModification {
+                resource,
+                detail: "a policy changed during batch installation".into(),
+            }),
+            LeaseStatus::Degraded(detail) => Err(Error::ActivationFailed {
+                resource: state.diagnostic_id(),
+                detail,
+            }),
+            LeaseStatus::Indeterminate(message) => Err(Error::IndeterminateMutation {
+                backend: self.inner.backend.kind(),
+                message,
+            }),
+        }
+    }
+
+    /// Resources awaiting durable publication or compensation.
+    pub fn pending_durability(&self) -> Vec<ResourceId> {
+        let state = self.state.lock();
+        let Binding::Journaled(journaled) = &state.binding else {
+            return vec![];
+        };
+        let mut ids = journaled
+            .records
+            .iter()
+            .chain(&journaled.retiring)
+            .filter(|entry| !matches!(entry.state, LiveState::Committed))
+            .map(|entry| entry.record.resource.clone())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    }
+
+    /// Moves this lease to another intent. New targets are verified before
+    /// old ones are released. On [pending publication](Error::UpdatePending)
+    /// or [cleanup](Error::CleanupPending), the new intent is already active.
+    /// Retain the lease and call [refresh](Self::refresh) to retry.
     pub fn update(&self, config: &DnsConfig) -> Result<()> {
-        let caps = self.inner.backend.capabilities();
-        let plan = validate_against(config, &caps)?;
-        self.inner.backend.validate_plan(config.scope(), &plan)?;
-        let mut guard = self.state.lock();
-        let Some(state) = guard.take() else {
-            return Err(Error::Conflict {
-                resource: self
-                    .resources
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| Error::invalid_config("lease owns no resources"))?,
-                reason: ConflictReason::LeaseNotActive,
-            });
-        };
-        if !matches!(state.phase, LeasePhase::Active)
-            || state.live.iter().any(|entry| {
-                let resource = entry.lock().record.resource.clone();
-                !self.inner.active.lock().contains_key(&resource)
-            })
-        {
-            *guard = Some(state);
-            return Err(Error::LeaseEnding);
-        }
-        let LiveLease {
-            live,
-            _locks,
-            phase,
-        } = state;
-        let repack = |live: Vec<Arc<Mutex<LiveRecord>>>| LiveLease {
-            live,
-            _locks,
-            phase,
-        };
-        for entry in &live {
-            let record = entry.lock().record.clone();
-            match self.inner.backend.resource_status(&record.identity) {
-                Ok(ResourceStatus::Same) => {}
-                Ok(status @ (ResourceStatus::Gone | ResourceStatus::Replaced)) => {
-                    *guard = Some(repack(live));
-                    return Err(match status {
-                        ResourceStatus::Gone => Error::ResourceGone {
-                            backend: self.inner.backend.kind(),
-                            resource: record.resource,
-                            message: "the leased native resource incarnation is gone; restore or abandon the lease".to_string(),
-                        },
-                        ResourceStatus::Replaced => Error::ResourceIdentity {
-                            backend: self.inner.backend.kind(),
-                            resource: record.resource,
-                            message: "the lease target was replaced; restore or abandon the lease".to_string(),
-                        },
-                        _ => unreachable!(),
-                    });
-                }
-                Ok(ResourceStatus::Ambiguous) => {
-                    *guard = Some(repack(live));
-                    return Err(Error::ResourceIdentity {
-                        backend: self.inner.backend.kind(),
-                        resource: record.resource,
-                        message: "the leased native resource incarnation cannot be proven; refusing update".to_string(),
-                    });
-                }
-                Err(error) => {
-                    *guard = Some(repack(live));
-                    return Err(error);
-                }
+        self.inner.validate(config)?;
+        let mut state = self.state.lock();
+        match state.phase {
+            Phase::Active => {}
+            Phase::Updating | Phase::Ended => {
+                return Err(Error::Conflict {
+                    resource: state.diagnostic_id(),
+                    reason: ConflictReason::LeaseNotActive,
+                });
             }
+            _ => return Err(Error::LeaseEnding),
         }
-        let wanted = match self.inner.backend.resolve_resources(config.scope(), &plan) {
-            Ok(wanted) => wanted,
-            Err(error) => {
-                *guard = Some(repack(live));
-                return Err(error);
+        state.phase = Phase::Updating;
+        // A panic can interrupt a transaction at any instruction. Invalidate
+        // volatile authority and leave only published evidence for recovery.
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.transition(&self.inner, &self.state, config, false)?;
+            if let Binding::Journaled(binding) = &mut state.binding {
+                binding.retire(&self.inner)?;
+            }
+            Ok(())
+        })) {
+            Ok(result) => result,
+            Err(payload) => {
+                drop(state);
+                let _ = self.end(Phase::Ended);
+                std::panic::resume_unwind(payload);
             }
         };
-        let mut wanted_sorted = wanted;
-        wanted_sorted.sort();
-        let mut owned_sorted: Vec<ResourceId> = live
-            .iter()
-            .map(|record| record.lock().record.resource.clone())
-            .collect();
-        owned_sorted.sort();
-        if wanted_sorted != owned_sorted {
-            *guard = Some(repack(live));
-            return Err(Error::UpdateRequiresRebind {
-                owned: owned_sorted,
-                requested: wanted_sorted,
-            });
-        }
-        // Hold every per-resource token for the whole transaction so
-        // reconciliation and concurrent updates cannot interleave with it.
-        let token_guards: Vec<_> = owned_sorted
-            .iter()
-            .map(|resource| self.inner.lease_token(resource).lock_arc())
-            .collect();
-        let result = self.inner.transact_update(&live, &plan);
-        drop(token_guards);
-        *guard = Some(repack(live));
+        state.phase = Phase::Active;
+        drop(state);
         self.inner.rescan_enforce();
         result
     }
 
-    /// Restores the pre-lease state and ends the lease.
-    ///
-    /// This is the canonical way to end a lease. It consumes the lease; every
-    /// owned resource is restored independently while the lease still owns
-    /// current state ([`crate::OwnershipIdentity::Durable`] identity, or
-    /// best-effort DNS comparison). Resources whose state was externally modified keep their
-    /// journal record, and the first failure is reported through
-    /// [`LeaseFailure`] together with the still-usable lease so it can be
-    /// retried or explicitly given up with [`Lease::abandon`]. A no-op lease
-    /// (desired already in effect) restores trivially by clearing its
-    /// journal without touching the system, unless an external change
-    /// arrived meanwhile.
-    ///
-    /// ```no_run
-    /// # use osdns::{DnsConfig, DnsManager, DnsScope, InterfaceSelector};
-    /// # fn main() -> osdns::Result<()> {
-    /// # let manager = DnsManager::builder().owner("io.example.agent").build()?;
-    /// # let config = DnsConfig::builder(DnsScope::Interface(InterfaceSelector::Default))
-    /// #     .nameserver("127.0.0.1".parse().unwrap()).build()?;
-    /// # let lease = manager.apply(&config)?;
-    /// match lease.restore() {
-    ///     Ok(()) => {}
-    ///     Err(failure) if failure.error.is_external_modification() => {
-    ///         failure.lease.abandon()?;
-    ///     }
-    ///     Err(failure) => return Err(failure.error),
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// Re-evaluates interface selection and retries outstanding publication
+    /// and cleanup. Numeric selectors must still name the original interface.
+    /// Enforce follows names and the default route on topology changes.
+    pub fn refresh(&self) -> Result<()> {
+        let mut state = self.state.lock();
+        if state.phase != Phase::Active {
+            return Err(Error::LeaseEnding);
+        }
+        let intent = state.intent.clone();
+        self.inner.validate(&intent)?;
+        if matches!(intent.scope(), DnsScope::Interface(_))
+            || matches!(state.binding, Binding::Session(_))
+        {
+            state.transition(&self.inner, &self.state, &intent, true)?;
+        }
+        if let Binding::Journaled(journaled) = &mut state.binding {
+            journaled.finish(&self.inner)?;
+        }
+        Ok(())
+    }
+
+    /// Releases this lease. A failed release returns the remaining ownership for retry.
     #[allow(clippy::result_large_err)]
     pub fn restore(self) -> std::result::Result<(), LeaseFailure> {
-        match self.restore_state() {
-            Ok(()) => Ok(()),
-            Err(error) => Err(LeaseFailure { error, lease: self }),
-        }
+        self.end(Phase::Restoring)
+            .map_err(|error| LeaseFailure { error, lease: self })
     }
 
-    fn restore_state(&self) -> Result<()> {
-        let mut guard = self.state.lock();
-        let Some(state) = guard.take() else {
-            return Err(Error::Conflict {
-                resource: self
-                    .resources
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| Error::invalid_config("lease owns no resources"))?,
-                reason: ConflictReason::LeaseNotActive,
-            });
-        };
-        let LiveLease {
-            mut live,
-            mut _locks,
-            phase,
-        } = state;
-        let mut first_error = None;
-        live.retain(|record| {
-            let mut keep = true;
-            self.inner.with_live_record(record, |live| {
-                let resource = live.record.resource.clone();
-                self.inner.unregister_active(&resource);
-                match self.inner.restore_live_state(live) {
-                    Ok(()) => {
-                        _locks.retain(|lock| lock.resource() != &resource);
-                        keep = false;
-                    }
-                    Err(error) => {
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
-                    }
-                }
-            });
-            keep
-        });
-        if matches!(phase, LeasePhase::Active) {
-            self.inner.release_enforce_watch();
-        }
-        match first_error {
-            None => {
-                drop(_locks);
-                Ok(())
-            }
-            Some(error) => {
-                *guard = Some(LiveLease {
-                    live,
-                    _locks,
-                    phase: LeasePhase::Restoring,
-                });
-                Err(error)
-            }
-        }
-    }
-
-    /// Ends the lease without touching the system: the ownership claims are
-    /// released and the journal records removed.
-    ///
-    /// On failure, returns the lease with unresolved records and locks for retry.
-    /// Dropping that returned lease retries journal removal without restoring DNS.
-    /// A record that still cannot be removed remains eligible for crash recovery.
-    /// Use this when the current
-    /// (externally modified) state should win - typically after
-    /// [`Error::ExternalModification`] from [`Lease::restore`]. Never fails
-    /// due to external state; only journal I/O errors are reported.
+    /// Relinquishes durable claims without changing shared DNS. Native sessions
+    /// always close on release, so their still-owned temporary keys disappear.
     #[allow(clippy::result_large_err)]
     pub fn abandon(self) -> std::result::Result<(), LeaseFailure> {
-        match self.abandon_state() {
-            Ok(()) => Ok(()),
-            Err(error) => Err(LeaseFailure { error, lease: self }),
-        }
+        self.end(Phase::Abandoning)
+            .map_err(|error| LeaseFailure { error, lease: self })
     }
 
-    fn abandon_state(&self) -> Result<()> {
-        let mut guard = self.state.lock();
-        let Some(LiveLease {
-            mut live,
-            mut _locks,
-            phase,
-        }) = guard.take()
-        else {
+    fn end(&self, phase: Phase) -> Result<()> {
+        let mut state = self.state.lock();
+        if state.phase == Phase::Ended {
             return Ok(());
-        };
-        let mut failure = None;
-        live.retain(|record| {
-            let mut keep = true;
-            self.inner.with_live_record(record, |live| {
-                let resource = &live.record.resource;
-                self.inner.unregister_active(resource);
-                match self.inner.journal.remove(&live.record.lease_id, resource) {
-                    Ok(()) => {
-                        _locks.retain(|lock| lock.resource() != resource);
-                        keep = false;
-                    }
-                    Err(error) => {
-                        failure.get_or_insert(error);
-                    }
-                }
-            });
-            keep
-        });
-        if matches!(phase, LeasePhase::Active) {
-            self.inner.release_enforce_watch();
         }
-        if let Some(error) = failure {
-            *guard = Some(LiveLease {
-                live,
-                _locks,
-                phase: LeasePhase::Abandoning,
-            });
-            Err(error)
+        let abandon = phase == Phase::Abandoning || state.phase == Phase::Abandoning;
+        let crash = state.phase == Phase::Updating || phase == Phase::Ended;
+        state.phase = if abandon {
+            Phase::Abandoning
         } else {
+            Phase::Restoring
+        };
+        let mut errors = Vec::new();
+        let inner = &self.inner;
+        let observing = std::mem::take(&mut state.observing);
+        match &mut state.binding {
+            Binding::Session(session) => {
+                for resource in session.resources() {
+                    inner.unregister_active(resource);
+                }
+                if let Err(error) = session.close() {
+                    errors.push(error);
+                }
+            }
+            Binding::Journaled(journaled) => {
+                for entries in [&mut journaled.records, &mut journaled.retiring] {
+                    entries.retain_mut(|entry| {
+                        let resource = entry.record.resource.clone();
+                        inner.unregister_active(&resource);
+                        let result = if crash {
+                            Ok(())
+                        } else if abandon {
+                            inner.journal.remove(&entry.record.lease_id, &resource)
+                        } else {
+                            inner.restore_live_state(entry)
+                        };
+                        match result {
+                            Ok(()) => {
+                                journaled.locks.retain(|lock| lock.resource() != &resource);
+                                false
+                            }
+                            Err(error) => {
+                                errors.push(error);
+                                true
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        if errors.is_empty() {
+            state.phase = Phase::Ended;
+        }
+        drop(state);
+        if observing {
+            inner.release_enforce_watch();
+        }
+        if errors.is_empty() {
             Ok(())
+        } else {
+            Err(transaction_error(errors.remove(0), errors))
         }
     }
 
-    /// Releases locks and live registration without restoring or removing
-    /// journals. Models process death for crash-recovery tests: in-memory
-    /// proof is discarded.
+    /// Simulates abrupt process termination for recovery tests.
     #[cfg(feature = "test-util")]
     pub fn debug_release_locks_keep_journal(self) {
-        let mut guard = self.state.lock();
-        if let Some(LiveLease {
-            live,
-            _locks,
-            phase,
-        }) = guard.take()
-        {
-            for record in &live {
-                self.inner.with_live_record(record, |live| {
-                    let resource = live.record.resource.clone();
-                    self.inner.unregister_active(&resource);
-                });
-            }
-            drop(_locks);
-            if matches!(phase, LeasePhase::Active) {
-                self.inner.release_enforce_watch();
-            }
-        }
+        let _ = self.end(Phase::Ended);
     }
 }
 
-/// Failure returned by [`Lease::restore`] or [`Lease::abandon`]; retains the lease.
+/// A failed explicit release returns the remaining lease for retry.
 ///
-/// `error` is typically [`Error::ExternalModification`]: nothing was mutated
-/// for the conflicting resource and its journal record was kept. The lease
-/// still holds its locks, so the caller can retry `restore` after the
-/// external state settles, or call [`Lease::abandon`] to leave the external
-/// state in place. Convert to [`Error`] with `failure.error` or `into()`
-/// when the lease should simply be dropped (dropping performs best-effort
-/// restoration per resource, or journal cleanup after a failed abandon).
+/// Successfully restored resources have already been unlocked. Keep the
+/// failure's lease to retry [`Lease::restore`], or explicitly [`Lease::abandon`]
+/// the remaining durable claims if the external state should win. Closing
+/// a native session is final even when a detached foreign key is reported.
+/// Converting to [`Error`] drops the lease and triggers best-effort cleanup.
 pub struct LeaseFailure {
     /// Why restoration or journal abandonment failed.
     pub error: Error,
-    /// The lease, still holding its resource locks and journal records.
+    /// The lease and any remaining locks or journal claims.
     pub lease: Lease,
+}
+
+impl fmt::Display for LeaseFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "could not release DNS lease {} ({})",
+            self.lease.lease_id(),
+            self.error
+        )
+    }
+}
+
+impl std::error::Error for LeaseFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
 }
 
 impl From<LeaseFailure> for Error {
@@ -526,7 +839,7 @@ impl fmt::Debug for Lease {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Lease")
             .field("owner", &self.inner.owner)
-            .field("resources", &self.resources)
+            .field("resources", &self.resources())
             .field("lease_id", &self.lease_id)
             .field("is_noop", &self.is_noop)
             .finish()
@@ -535,31 +848,50 @@ impl fmt::Debug for Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if let Some(LiveLease {
-            live,
-            _locks,
-            phase,
-        }) = self.state.lock().take()
-        {
-            for record in &live {
-                self.inner.with_live_record(record, |live| {
-                    let resource = live.record.resource.clone();
-                    if matches!(phase, LeasePhase::Abandoning) {
-                        if let Err(_error) = self.inner.journal.remove(&live.record.lease_id, &resource) {
-                            osdns_warn!(resource = %resource, error = %_error, "abandon cleanup remains journaled for explicit recovery");
-                        }
-                    } else {
-                        if let Err(_error) = self.inner.restore_live_state(live) {
-                            osdns_warn!(resource = %resource, error = %_error, "lease drop could not restore; journal remains available for recovery");
-                        }
-                    }
-                    self.inner.unregister_active(&resource);
-                });
-            }
-            drop(_locks);
-            if matches!(phase, LeasePhase::Active) {
-                self.inner.release_enforce_watch();
-            }
+        if let Err(_error) = self.end(Phase::Restoring) {
+            osdns_warn!(error = %_error, "DNS lease cleanup failed");
         }
+    }
+}
+
+#[cfg(all(test, feature = "test-util"))]
+mod tests {
+    use super::*;
+    use crate::testing::{FakeDns, manager_for_testing};
+    use std::time::Duration;
+
+    #[test]
+    fn stale_selector_binding_rejects_refresh_and_update_before_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDns::new();
+        let manager =
+            manager_for_testing("pinned", &dir.path().join("state"), &fake, Duration::ZERO)
+                .unwrap();
+        let policy = |index| {
+            DnsConfig::builder(DnsScope::Interface(InterfaceSelector::Index(index)))
+                .nameserver("192.0.2.53".parse().unwrap())
+                .build()
+                .unwrap()
+        };
+        let lease = manager.apply(&policy(1)).unwrap();
+        // Model a GUID that the current plan can no longer resolve. The DNS
+        // fields themselves can still match (e.g. an independent NRPT rule).
+        if let Binding::Journaled(state) = &mut lease.state.lock().binding {
+            state.pinned_guid = Some(Uuid::new_v4());
+        }
+        let generation = fake.generation("fake:interface:1").unwrap();
+        assert!(matches!(lease.status(), LeaseStatus::Degraded(_)));
+        assert!(matches!(
+            lease.update(&policy(1)),
+            Err(Error::ResourceIdentity { .. })
+        ));
+        assert!(matches!(
+            lease.refresh(),
+            Err(Error::ResourceIdentity { .. })
+        ));
+        assert_eq!(generation, fake.generation("fake:interface:1").unwrap());
+        lease.update(&policy(2)).unwrap();
+        assert!(matches!(lease.status(), LeaseStatus::Installed(_)));
+        lease.restore().unwrap();
     }
 }

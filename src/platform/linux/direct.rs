@@ -7,7 +7,6 @@ use crate::interface::InterfaceInfo;
 use crate::normalize::NormalizedConfig;
 use crate::ownership::ResourceId;
 use crate::platform::linux;
-use crate::platform::unix::WatchDirectory;
 use crate::platform::unix::detect::{self, ResolvConfState};
 use crate::platform::unix::direct::{
     DirectFileMetadata, DirectPolicy, DirectResolvConf, FileOwner,
@@ -27,6 +26,9 @@ impl LinuxDirectPolicy {
 
 impl DirectPolicy for LinuxDirectPolicy {
     fn check_usable(&self, path: &Path) -> Result<()> {
+        if path == Path::new(detect::RESOLV_CONF_PATH) {
+            detect::allow_direct()?;
+        }
         match detect::classify(path) {
             ResolvConfState::Missing | ResolvConfState::Unmanaged => Ok(()),
             ResolvConfState::OpenResolv => Err(Error::unsupported(
@@ -66,7 +68,7 @@ impl DirectPolicy for LinuxDirectPolicy {
         metadata: Option<&DirectFileMetadata>,
         _restore_modified_time: bool,
         verify_expected: &dyn Fn() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<std::fs::File> {
         match rustix::fs::open(
             path,
             rustix::fs::OFlags::RDONLY
@@ -88,9 +90,10 @@ impl DirectPolicy for LinuxDirectPolicy {
                 .set_permissions(std::fs::Permissions::from_mode(metadata.mode))?;
         }
         file.sync_all()?;
+        let published = file.as_file().try_clone()?;
         verify_expected()?;
         file.commit()?;
-        Ok(())
+        Ok(published)
     }
 
     fn metadata_equivalent(
@@ -113,11 +116,12 @@ impl DirectPolicy for LinuxDirectPolicy {
         linux::list_interfaces()
     }
 
-    fn watch_directory(&self) -> WatchDirectory {
-        linux::watch::watch_directories
-    }
-
-    fn validate_plan(&self, _plan: &NormalizedConfig) -> Result<()> {
+    fn validate_plan(&self, plan: &NormalizedConfig) -> Result<()> {
+        if plan.nameservers.len() > 3 {
+            return Err(Error::invalid_config(
+                "the libc resolver accepts at most three nameservers",
+            ));
+        }
         Ok(())
     }
 

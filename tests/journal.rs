@@ -60,9 +60,11 @@ fn inconsistent_record_claims_fail_before_native_mutation(#[case] corruption: &s
         "backend" => record["backend"] = json!("systemd-resolved"),
         "identity_backend" => {
             record["identity"]["backend"] = json!("windows-ip-helper");
-            record["identity"]["data"] = json!(null);
+            record["identity"]["data"] = json!("untracked");
         }
-        "identity_data" => record["identity"]["data"] = json!({ "incarnation": "not-a-number" }),
+        "identity_data" => {
+            record["identity"]["data"]["fake"] = json!({ "incarnation": "not-a-number" })
+        }
         _ => unreachable!(),
     }
     if !matches!(corruption, "filename" | "duplicate") {
@@ -164,7 +166,7 @@ fn prepared_record_persisted_before_mutation() {
     injector.clear();
 
     let record = journal_record_json(&fixture.dir);
-    assert_eq!(record["schema_version"], 4);
+    assert_eq!(record["schema_version"], 5);
     assert_eq!(record["owner"], "io.osdns.test");
     assert_eq!(record["resource"], IFACE1);
     assert_eq!(record["backend"], "fake");
@@ -181,7 +183,7 @@ fn applied_record_persisted_after_verification() {
     let record = journal_record_json(&fixture.dir);
     assert_eq!(record["phase"], "Applied");
     assert_eq!(
-        record["applied"]["data"]["state"]["Configured"]["nameservers"][0],
+        record["applied"]["data"]["fake"]["state"]["Configured"]["nameservers"][0],
         "1.1.1.1"
     );
     lease.restore().unwrap();
@@ -240,7 +242,7 @@ fn unknown_schema_fails_closed() {
         err,
         Error::UnsupportedJournalVersion {
             found: 99,
-            supported: 4,
+            supported: 5,
             ..
         }
     ));
@@ -252,6 +254,7 @@ fn unknown_schema_fails_closed() {
 }
 
 #[rstest]
+#[case(4, br#"{"schema_version":4,"phase":"Applied"}"#.as_slice())]
 #[case(1, include_bytes!("fixtures/journal-schema-1.json").as_slice())]
 #[case(3, include_bytes!("fixtures/journal-openresolv-0.2-applied.json").as_slice())]
 fn incompatible_published_schemas_are_retained_without_mutation(
@@ -262,7 +265,7 @@ fn incompatible_published_schemas_are_retained_without_mutation(
     let path = fixture.dir.join("journal").join("incompatible.json");
     write_journal(&path, bytes).unwrap();
     assert!(
-        matches!(fixture.manager.recover_stale(), Err(Error::UnsupportedJournalVersion { found, supported: 4, .. }) if found == version)
+        matches!(fixture.manager.recover_stale(), Err(Error::UnsupportedJournalVersion { found, supported: 5, .. }) if found == version)
     );
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }

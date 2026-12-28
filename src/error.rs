@@ -6,61 +6,38 @@ use crate::ownership::ResourceId;
 /// Crate-wide result type.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// The typed error model of `osdns`.
+/// Errors from policy validation, native execution, observation and recovery.
 ///
-/// Variants carry structured context (backend, resource) instead of collapsing
-/// everything into strings. Platform-specific detail lives in the message
-/// fields of each variant.
+/// Builder and [preflight](crate::DnsManager::validate) errors leave DNS
+/// untouched. An error from a live operation can describe one step of a
+/// multi-resource change. Always retain the lease until release succeeds
+/// or you deliberately relinquish its remaining claims.
 ///
-/// # Operational semantics
-///
-/// - [`Error::UnsupportedPlatform`]: nothing was mutated. This compilation
-///   target has no OS DNS backend (for example Android). The crate still
-///   builds; constructing a system [`DnsManager`](crate::DnsManager) fails here.
-/// - [`Error::Unsupported`]: nothing was mutated. The backend cannot
-///   represent the request. Do not retry without changing the configuration;
-///   probe [`Capabilities`](crate::Capabilities) first.
-/// - [`Error::RequiresPrivilege`]: a native operation lacked permission.
-///   Sequential native writes may already have changed part of a resource;
-///   inspect retained state before retrying. `osdns` never escalates itself.
-/// - [`Error::BackendUnavailable`]: nothing was mutated. The backend or an OS
-///   resource it depends on is missing. The caller may retry later or select
-///   a different backend.
-/// - [`Error::Timeout`]: the operation (usually lock acquisition) exceeded its
-///   deadline. Nothing was mutated by this call, but another lease may hold
-///   the resource; retry with backoff or abandon.
-/// - [`Error::Conflict`]: nothing was mutated by this call. Another lease or
-///   an unresolved journal blocks ownership; see [`ConflictReason`]. A lease
-///   that reports this remains usable.
-/// - [`Error::ExternalModification`]: nothing was mutated. Current state
-///   matches neither the applied nor the original snapshot. The lease remains
-///   usable: retry [`Lease::restore`](crate::Lease::restore), or call
-///   [`Lease::abandon`](crate::Lease::abandon) to leave external state in
-///   place. Journal state is retained for recovery.
-/// - [`Error::InvalidConfig`]: nothing was mutated. The request failed
-///   validation before any lock, journal write, or OS call; fix the input.
-/// - [`Error::UpdateRequiresRebind`]: nothing was mutated. The requested
-///   config is valid but resolves to a different resource set than the lease
-///   owns. Drop this lease (restore or abandon) and apply fresh.
-/// - [`Error::VerificationFailed`]: the mutation was applied but read-back did
-///   not match. A rollback to the captured state was attempted (best-effort)
-///   and the journal record was kept, so [`DnsManager::recover_stale`](crate::DnsManager::recover_stale)
-///   can finish the work. The lease remains usable.
-/// - [`Error::JournalCorrupt`]: no mutation was attempted. The call fails
-///   closed; inspect retained state before choosing a recovery action.
-/// - [`Error::UnsupportedJournalVersion`]: the durable state belongs to an
-///   incompatible journal format. Restore or abandon it with the writing version.
-/// - [`Error::ResourceGone`]: the named native incarnation no longer exists;
-///   its owned state cannot still affect the OS.
-/// - [`Error::ResourcePlatform`] / [`Error::ResourceIdentity`]: a native
-///   failure or identity ambiguity scoped to the carried resource.
-/// - [`Error::Io`] / [`Error::Platform`]: the effect is backend-dependent.
-///   Assume the state may have changed, keep the lease, and use read-back
-///   ([`DnsManager::snapshot`](crate::DnsManager::snapshot)) or recovery to
-///   determine the outcome before retrying.
+/// - [Verification](Self::VerificationFailed) checks native settings.
+///   [Activation](Self::ActivationFailed) checks propagation and precedence.
+/// - [Pending publication](Self::UpdatePending) and [pending cleanup](Self::CleanupPending)
+///   mean the new intent has been accepted. Retry [refresh](crate::Lease::refresh).
+/// - [Indeterminate mutations](Self::IndeterminateMutation) require observation.
+///   [Transaction failures](Self::TransactionFailed) retain secondary errors
+///   encountered while reverting or publishing evidence.
+/// - [Conflicts](Self::Conflict) and [external modifications](Self::ExternalModification)
+///   protect contested resources. An incompatible or corrupt journal cannot
+///   authorize restoration. Inspect [recovery outcomes](crate::RecoveryOutcome)
+///   and the [current status](crate::Lease::status) before deciding how to proceed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// The active or required backend was excluded from this build.
+    #[error("DNS backend {0} is not compiled for this target")]
+    BackendNotCompiled(BackendKind),
+    /// The owned record was installed, but resolver propagation or precedence failed.
+    #[error("resolver activation failed for {resource}: {detail}")]
+    ActivationFailed {
+        /// The source record whose policy was ineffective.
+        resource: ResourceId,
+        /// What failed to propagate.
+        detail: String,
+    },
     /// Publication failed. Preserve transaction state even if the new record is visible.
     #[error(
         "journal publication failed; publication may have occurred: {may_have_published}: {source}"
@@ -139,9 +116,8 @@ pub enum Error {
     },
     /// This compilation target has no operating-system DNS backend.
     ///
-    /// Nothing was mutated. `osdns` compiles on Android and other targets
-    /// without a DNS backend, but a real manager cannot be constructed there.
-    /// This is not [`Error::Unsupported`]: there is no backend to probe.
+    /// The crate can still compile on targets such as Android. Constructing
+    /// a system manager there fails before probing the OS.
     #[error("unsupported platform ({os}): no OS DNS backend is implemented for this target")]
     UnsupportedPlatform {
         /// `std::env::consts::OS` for the compiled target.
@@ -149,7 +125,7 @@ pub enum Error {
     },
     /// The active backend cannot represent or perform the requested operation.
     ///
-    /// Nothing was mutated. Check [`Capabilities`](crate::Capabilities) before
+    /// Check [`Capabilities`](crate::Capabilities) before
     /// retrying with a different configuration.
     #[error("unsupported operation on {backend}: {reason}")]
     Unsupported {
@@ -166,13 +142,12 @@ pub enum Error {
     RequiresPrivilege(String),
     /// The backend or an OS resource it depends on is not available.
     ///
-    /// Nothing was mutated. Retry later or select a different backend.
+    /// Recheck the resolver path before retrying or rediscovering its owner.
     #[error("backend is unavailable: {0}")]
     BackendUnavailable(String),
     /// A bounded operation (e.g. acquiring a resource lock) exceeded its deadline.
     ///
-    /// Nothing was mutated by this call, but another lease may hold the
-    /// resource. Retry with backoff.
+    /// Another lease may hold the resource. Retry with backoff.
     #[error("operation timed out on {resource}: {operation}")]
     Timeout {
         /// The resource the operation targeted.
@@ -183,7 +158,7 @@ pub enum Error {
     /// The resource cannot be mutated right now because someone else owns it
     /// or a previous transaction blocks ownership.
     ///
-    /// Nothing was mutated by this call; see [`ConflictReason`]. The calling
+    /// See [`ConflictReason`]. The calling
     /// lease, if any, remains usable.
     #[error("resource conflict on {resource}: {reason}")]
     Conflict {
@@ -194,9 +169,8 @@ pub enum Error {
     },
     /// Another actor changed the DNS state after we applied ours.
     ///
-    /// The current state is neither the state we applied nor the state we
-    /// captured before applying. Per the ownership invariant, nothing was
-    /// mutated and the journal record was kept. The lease remains usable:
+    /// Further writes to the contested resource are refused. An identical
+    /// rewrite can also change native ownership evidence. With a live lease,
     /// retry [`Lease::restore`](crate::Lease::restore) or
     /// [`Lease::abandon`](crate::Lease::abandon) it.
     #[error("external modification detected on {resource}: {detail}")]
@@ -208,32 +182,30 @@ pub enum Error {
     },
     /// The requested configuration is invalid or not representable.
     ///
-    /// Nothing was mutated; validation runs before locks, journals, or OS
-    /// calls. Fix the input and retry.
+    /// This can also arise while decoding a native value.
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
-    /// The requested update is valid but cannot be applied to this lease
-    /// because it resolves to a different set of OS resources than the lease
-    /// owns.
-    ///
-    /// Nothing was mutated. A lease can never silently change what OS
-    /// resources it owns: restore or abandon this lease and apply the new
-    /// configuration fresh. This is distinct from [`Error::InvalidConfig`],
-    /// which means the configuration itself is malformed or unrepresentable.
-    #[error("update requires a fresh lease: owned {owned:?} vs requested {requested:?}")]
-    UpdateRequiresRebind {
-        /// Resources currently owned by the lease.
-        owned: Vec<ResourceId>,
-        /// Resources the requested configuration would require.
-        requested: Vec<ResourceId>,
+    /// The new intent verified, but final publication is incomplete. The lease
+    /// keeps the new intent, pending evidence and any displaced resources.
+    #[error("new DNS intent verified with {} outstanding publication failure(s)", failures.len())]
+    UpdatePending {
+        /// Failures encountered while finalizing verified resources.
+        failures: Vec<Error>,
+    },
+    /// The new intent was installed, but displaced resources need cleanup.
+    /// Retry with [`crate::Lease::refresh`] or release the lease.
+    #[error("new DNS intent installed with {} outstanding cleanup failure(s)", failures.len())]
+    CleanupPending {
+        /// Why each displaced resource could not be released.
+        failures: Vec<Error>,
     },
     /// A mutation was applied but the read-back from the system did not match
     /// the desired semantics.
     ///
-    /// A rollback to the captured state was attempted best-effort and the
-    /// journal record was kept for
+    /// Compensation uses any available ownership evidence. Unresolved durable
+    /// claims remain available to
     /// [`DnsManager::recover_stale`](crate::DnsManager::recover_stale). The
-    /// lease remains usable.
+    /// outcome can include failures on other resources.
     #[error("verification failed on {resource}: {detail}")]
     VerificationFailed {
         /// The resource that failed verification.
@@ -243,10 +215,9 @@ pub enum Error {
     },
     /// A journal record uses an intentionally incompatible format version.
     ///
-    /// No mutation was attempted. osdns does not migrate pre-v1 durable
-    /// state; clear or reset the old state directory before upgrading.
+    /// Use the writing version to recover its records before upgrading.
     #[error(
-        "unsupported journal schema version {found} in {path} (supported: {supported}); clear or reset old osdns state before upgrading"
+        "unsupported journal schema version {found} in {path} (supported: {supported}); recover with the writing version before upgrading"
     )]
     UnsupportedJournalVersion {
         /// Journal file containing the incompatible record.
@@ -258,8 +229,7 @@ pub enum Error {
     },
     /// A current-schema journal record is malformed or internally inconsistent.
     ///
-    /// This is always treated as fail-closed: no mutation is attempted.
-    /// Inspect the state directory manually.
+    /// This record cannot authorize a mutation. Inspect the state directory.
     #[error("journal is corrupt: {0}")]
     JournalCorrupt(String),
     /// An I/O error occurred while operating on state or lock files.
@@ -294,6 +264,7 @@ impl Error {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn unsupported_platform() -> Self {
         Error::UnsupportedPlatform {
             os: std::env::consts::OS,

@@ -10,7 +10,9 @@
 mod common;
 
 use common::*;
+#[cfg(feature = "systemd-resolved")]
 use osdns::capability::BackendKind;
+#[cfg(feature = "resolv-conf")]
 use osdns::testing::manager_for_backend;
 
 #[test]
@@ -26,13 +28,14 @@ fn detection_selects_a_real_backend_or_reports_honestly() {
             assert!(caps.backend.is_real());
             assert!(caps.read);
         }
-        Err(osdns::Error::BackendUnavailable(_)) => {}
+        Err(osdns::Error::BackendUnavailable(_) | osdns::Error::BackendNotCompiled(_)) => {}
         Err(osdns::Error::RequiresPrivilege(_)) => {}
         Err(error) => panic!("unexpected detection error: {error}"),
     }
 }
 
 #[test]
+#[cfg(feature = "systemd-resolved")]
 fn resolved_backend_roundtrip_when_available() {
     if !resolve1_available() {
         return;
@@ -75,7 +78,7 @@ fn resolved_backend_roundtrip_when_available() {
         )))
         .unwrap();
     // Reading a real adapter is safe without opting into DNS mutations.
-    if std::env::var_os("OSDNS_ALLOW_SYSTEM_MUTATION").is_none() {
+    if std::env::var("OSDNS_ALLOW_SYSTEM_MUTATION").as_deref() != Ok("1") {
         return;
     }
     assert_eq!(
@@ -102,12 +105,14 @@ fn resolved_backend_roundtrip_when_available() {
     assert_eq!(before.nameservers(), after.nameservers());
 }
 
+#[cfg(feature = "systemd-resolved")]
 fn resolve1_available() -> bool {
     zbus_system_service("org.freedesktop.resolve1")
 }
 
+#[cfg(feature = "systemd-resolved")]
 fn zbus_system_service(name: &str) -> bool {
-    zbus::block_on(async {
+    zruntime::block_on(async {
         let conn = zbus::Connection::system().await?;
         let proxy = zbus::fdo::DBusProxy::new(&conn).await?;
         Ok::<_, zbus::Error>(proxy.name_has_owner(name.try_into()?).await?)
@@ -116,8 +121,9 @@ fn zbus_system_service(name: &str) -> bool {
 }
 
 #[test]
+#[cfg(feature = "resolv-conf")]
 fn dhcp_file_replacement_race_is_transitional() {
-    if std::env::var_os("OSDNS_ALLOW_SYSTEM_MUTATION").is_none() {
+    if std::env::var("OSDNS_ALLOW_SYSTEM_MUTATION").as_deref() != Ok("1") {
         return;
     }
     let dir = temp_dir("linux-dhcp-race");

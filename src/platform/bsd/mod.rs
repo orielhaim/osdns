@@ -1,3 +1,4 @@
+#[cfg(feature = "resolv-conf")]
 pub(crate) mod direct;
 pub(crate) mod watch;
 
@@ -9,16 +10,12 @@ use std::sync::Arc;
 use nix::ifaddrs::getifaddrs;
 use nix::net::if_::{InterfaceFlags, if_nametoindex};
 
+use crate::BackendKind;
 use crate::error::{Error, Result};
 use crate::interface::InterfaceInfo;
 use crate::normalize::NormalizedConfig;
 use crate::platform::Backend;
 use crate::platform::unix::detect::{self, ResolvConfState};
-use crate::platform::unix::openresolv::{self as shared_openresolv, ResolvconfPlatform};
-
-pub(crate) fn resource_prefix() -> &'static str {
-    std::env::consts::OS
-}
 
 pub(crate) fn list_interfaces() -> Result<Vec<InterfaceInfo>> {
     let mut interfaces = BTreeMap::<String, (u32, InterfaceFlags)>::new();
@@ -79,38 +76,28 @@ pub(crate) fn validate_resolver_limits(plan: &NormalizedConfig) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn new_resolvconf(owner: &str) -> Result<shared_openresolv::Resolvconf> {
-    let probe = shared_openresolv::probe().ok_or_else(|| {
-        Error::BackendUnavailable(
-            "openresolv owns /etc/resolv.conf, but a verified openresolv backend was not found"
-                .to_string(),
-        )
-    })?;
-    Ok(shared_openresolv::Resolvconf::new(
-        probe,
-        owner,
-        ResolvconfPlatform {
-            resource_prefix: resource_prefix(),
-            list_interfaces,
-            watch_directory: watch::watch_directories,
-            validate_plan: validate_resolver_limits,
-        },
-    ))
-}
-
 pub(crate) fn select(owner: &str) -> Result<Arc<dyn Backend>> {
+    let _ = owner;
     match detect::classify(std::path::Path::new(detect::RESOLV_CONF_PATH)) {
-        ResolvConfState::OpenResolv => Ok(Arc::new(new_resolvconf(owner)?)),
+        ResolvConfState::OpenResolv => {
+            #[cfg(feature = "openresolv")]
+            {
+                crate::platform::unix::records::new(BackendKind::Openresolv, owner, None)
+            }
+            #[cfg(not(feature = "openresolv"))]
+            {
+                Err(Error::BackendNotCompiled(BackendKind::Openresolv))
+            }
+        }
         ResolvConfState::Unmanaged | ResolvConfState::Missing => {
-            if shared_openresolv::configuration_blocks_direct(std::path::Path::new(
-                detect::RESOLV_CONF_PATH,
-            )) {
-                Err(Error::BackendUnavailable(
-                    "an Openresolv configuration is present but cannot be verified; refusing direct resolv.conf mutation"
-                        .to_string(),
-                ))
-            } else {
+            detect::allow_direct()?;
+            #[cfg(feature = "resolv-conf")]
+            {
                 Ok(Arc::new(direct::new()))
+            }
+            #[cfg(not(feature = "resolv-conf"))]
+            {
+                Err(Error::BackendNotCompiled(BackendKind::ResolvConfFile))
             }
         }
         ResolvConfState::Foreign => Err(Error::BackendUnavailable(

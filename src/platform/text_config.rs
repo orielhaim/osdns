@@ -4,8 +4,15 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use serde::{Deserialize, Serialize};
-
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd", target_os = "netbsd"),
+    any(
+        feature = "resolv-conf",
+        feature = "openresolv",
+        feature = "debian-resolvconf",
+        feature = "test-util"
+    )
+))]
 use crate::error::{Error, Result};
 use crate::normalize::{DnsSuffix, NormalizedConfig};
 
@@ -26,7 +33,32 @@ pub(crate) fn build_resolv_conf_content(plan: &NormalizedConfig) -> Vec<u8> {
     text.into_bytes()
 }
 
-pub(crate) fn parse_resolv_conf_content(bytes: &[u8]) -> Result<(Vec<IpAddr>, Vec<DnsSuffix>)> {
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd", target_os = "netbsd"),
+    any(
+        feature = "resolv-conf",
+        feature = "openresolv",
+        feature = "debian-resolvconf",
+        feature = "test-util"
+    )
+))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ResolverFile {
+    pub(crate) nameservers: Vec<IpAddr>,
+    pub(crate) search: Vec<DnsSuffix>,
+    pub(crate) rotate: bool,
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd", target_os = "netbsd"),
+    any(
+        feature = "resolv-conf",
+        feature = "openresolv",
+        feature = "debian-resolvconf",
+        feature = "test-util"
+    )
+))]
+pub(crate) fn parse_resolv_conf_content(bytes: &[u8]) -> Result<ResolverFile> {
     let config = resolv_conf::Config::parse(bytes)
         .map_err(|e| Error::invalid_config(format_args!("unparseable resolv.conf content: {e}")))?;
     let nameservers = config.nameservers.iter().map(IpAddr::from).collect();
@@ -37,7 +69,11 @@ pub(crate) fn parse_resolv_conf_content(bytes: &[u8]) -> Result<(Vec<IpAddr>, Ve
             search.push(suffix);
         }
     }
-    Ok((nameservers, search))
+    Ok(ResolverFile {
+        nameservers,
+        search,
+        rotate: config.rotate,
+    })
 }
 
 pub(crate) fn resolved_dns_from_plan(plan: &NormalizedConfig) -> Vec<(i32, Vec<u8>)> {
@@ -106,64 +142,6 @@ pub(crate) fn resolved_domains_to_public(
     (search, routing)
 }
 
-/// The DNS fields of a NetworkManager applied connection that osdns owns.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct NmDnsFields {
-    pub(crate) ipv4_dns: Vec<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) ipv4_dns_data: Option<Vec<String>>,
-    pub(crate) ipv4_dns_search: Vec<String>,
-    pub(crate) ipv4_ignore_auto_dns: bool,
-    pub(crate) ipv6_dns: Vec<Vec<u8>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) ipv6_dns_data: Option<Vec<String>>,
-    pub(crate) ipv6_dns_search: Vec<String>,
-    pub(crate) ipv6_ignore_auto_dns: bool,
-}
-
-impl NmDnsFields {
-    pub(crate) fn from_plan(plan: &NormalizedConfig, split_dns: bool) -> Self {
-        let mut fields = Self::default();
-        for ip in &plan.nameservers {
-            match ip {
-                IpAddr::V4(v4) => fields.ipv4_dns.push(u32::from_ne_bytes(v4.octets())),
-                IpAddr::V6(v6) => fields.ipv6_dns.push(v6.octets().to_vec()),
-            }
-        }
-        let mut search: Vec<String> = Vec::new();
-        for domain in &plan.search_domains {
-            if domain.is_root() {
-                continue;
-            }
-            let name = domain.as_str().to_string();
-            if !search.contains(&name) {
-                search.push(name);
-            }
-        }
-        let mut routing: Vec<String> = Vec::new();
-        if split_dns {
-            for domain in &plan.routing_domains {
-                // The root domain is the NetworkManager wildcard `~.`;
-                // never the accidental empty-string form `~`.
-                let name = domain.to_string();
-                if !search.contains(&name) && !routing.contains(&name) {
-                    routing.push(name);
-                }
-            }
-        }
-        let search_entries = search
-            .iter()
-            .cloned()
-            .chain(routing.iter().map(|r| format!("~{r}")))
-            .collect::<Vec<String>>();
-        fields.ipv4_dns_search = search_entries.clone();
-        fields.ipv6_dns_search = search_entries;
-        fields.ipv4_ignore_auto_dns = true;
-        fields.ipv6_ignore_auto_dns = true;
-        fields
-    }
-}
-
 /// Splits NetworkManager `dns-search` entries into `(search, routing)`.
 ///
 /// Entries starting with `~` are routing domains; the wildcard default route
@@ -216,10 +194,12 @@ mod tests {
                 .map(|s| DnsSuffix::parse(s).unwrap())
                 .collect(),
             default_route,
+            ..Default::default()
         }
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd"))]
     fn resolv_conf_content_roundtrip() {
         let p = plan(
             &["1.1.1.1", "2606:4700:4700::1111"],
@@ -233,9 +213,15 @@ mod tests {
             text,
             "nameserver 1.1.1.1\nnameserver 2606:4700:4700::1111\nsearch example.com corp.example\n"
         );
-        let (ns, search) = parse_resolv_conf_content(&content).unwrap();
-        assert_eq!(ns, p.nameservers);
-        assert_eq!(search, p.search_domains);
+        let parsed = parse_resolv_conf_content(&content).unwrap();
+        assert_eq!(parsed.nameservers, p.nameservers);
+        assert_eq!(parsed.search, p.search_domains);
+        assert!(!parsed.rotate);
+        assert!(
+            parse_resolv_conf_content(b"options rotate\n")
+                .unwrap()
+                .rotate
+        );
     }
 
     #[test]
@@ -292,53 +278,6 @@ mod tests {
     }
 
     #[test]
-    fn nm_fields_from_plan() {
-        let p = plan(
-            &["8.8.8.8", "2001:4860:4860::8888"],
-            &["corp.example"],
-            &["internal.example"],
-            None,
-        );
-        let fields = NmDnsFields::from_plan(&p, true);
-        assert_eq!(fields.ipv4_dns, vec![u32::from_be_bytes([8, 8, 8, 8])]);
-        assert_eq!(
-            fields.ipv6_dns,
-            vec![vec![
-                0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88
-            ]]
-        );
-        assert_eq!(
-            fields.ipv4_dns_search,
-            vec!["corp.example".to_string(), "~internal.example".to_string()]
-        );
-        assert_eq!(fields.ipv6_dns_search, fields.ipv4_dns_search);
-        assert!(fields.ipv4_ignore_auto_dns && fields.ipv6_ignore_auto_dns);
-    }
-
-    #[test]
-    fn nm_fields_root_routing_domain() {
-        let p = plan(&[], &[], &["."], None);
-        let fields = NmDnsFields::from_plan(&p, true);
-        assert_eq!(fields.ipv4_dns_search, vec!["~.".to_string()]);
-        assert_eq!(fields.ipv6_dns_search, vec!["~.".to_string()]);
-    }
-
-    #[test]
-    fn nm_fields_without_split_dns_drop_routing() {
-        let p = plan(&["1.1.1.1"], &["corp.example"], &["internal.example"], None);
-        let fields = NmDnsFields::from_plan(&p, false);
-        assert_eq!(fields.ipv4_dns_search, vec!["corp.example".to_string()]);
-    }
-
-    #[test]
-    fn nm_root_routing_domain_serialization_is_canonical_wildcard() {
-        let p = plan(&[], &[], &["."], None);
-        let fields = NmDnsFields::from_plan(&p, true);
-        assert_eq!(fields.ipv4_dns_search, vec!["~.".to_string()]);
-        assert_eq!(fields.ipv6_dns_search, vec!["~.".to_string()]);
-    }
-
-    #[test]
     fn nm_root_routing_domain_parsing_roundtrip() {
         // Canonical form.
         let (search, routing) =
@@ -348,28 +287,6 @@ mod tests {
         // Legacy bare `~` is accepted as the same root.
         let (_, routing) = parse_nm_search_entries(&["~".to_string()]);
         assert_eq!(routing, vec![DnsSuffix::root()]);
-    }
-
-    #[test]
-    fn nm_routing_entries_roundtrip_through_plan() {
-        let p = plan(
-            &["1.1.1.1"],
-            &["corp.example"],
-            &[".", "internal.example"],
-            None,
-        );
-        let fields = NmDnsFields::from_plan(&p, true);
-        assert!(fields.ipv4_dns_search.contains(&"~.".to_string()));
-        assert!(
-            fields
-                .ipv4_dns_search
-                .contains(&"~internal.example".to_string())
-        );
-        let (search, routing) = parse_nm_search_entries(&fields.ipv4_dns_search);
-        assert_eq!(search, p.search_domains);
-        assert_eq!(routing.len(), 2);
-        assert!(routing.contains(&DnsSuffix::root()));
-        assert!(routing.contains(&DnsSuffix::parse("internal.example").unwrap()));
     }
 
     #[test]

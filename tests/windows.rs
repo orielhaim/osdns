@@ -4,7 +4,7 @@
 //! are gated behind the `OSDNS_ALLOW_SYSTEM_MUTATION=1` environment variable
 //! and must only run on disposable machines with administrator privileges.
 
-#![cfg(target_os = "windows")]
+#![cfg(all(target_os = "windows", feature = "windows"))]
 #![cfg(feature = "test-util")]
 
 mod common;
@@ -34,7 +34,7 @@ fn default_backend_is_windows_ip_helper() {
     assert_eq!(caps.backend, BackendKind::WindowsIpHelper);
     assert!(caps.read);
     assert!(caps.per_interface_dns);
-    assert!(caps.split_dns);
+    assert!(caps.split_dns.available());
     assert!(caps.default_route);
     assert!(caps.watch);
     assert!(caps.cache_flush);
@@ -88,7 +88,7 @@ fn validation_accepts_supported_split_dns() {
     };
     let caps = manager.capabilities().unwrap();
     let expected: Capabilities = caps;
-    assert!(expected.split_dns);
+    assert!(expected.split_dns.available());
     let config = DnsConfig::builder(DnsScope::Interface(InterfaceSelector::Index(1)))
         .nameserver(ip("1.1.1.1"))
         .routing_domain("corp.example")
@@ -99,7 +99,7 @@ fn validation_accepts_supported_split_dns() {
 
 #[test]
 fn mutation_requires_explicit_opt_in() {
-    if std::env::var_os("OSDNS_ALLOW_SYSTEM_MUTATION").is_none() {
+    if std::env::var("OSDNS_ALLOW_SYSTEM_MUTATION").as_deref() != Ok("1") {
         return;
     }
     let Some((manager, _state_dir)) = real_manager("win-mutate") else {
@@ -124,5 +124,27 @@ fn mutation_requires_explicit_opt_in() {
             lease.restore().unwrap();
         }
         Err(error) => panic!("unexpected apply error: {error}"),
+    }
+}
+
+#[test]
+fn native_ip_route_and_registry_subscriptions_cancel_repeatedly() {
+    let Some((manager, _state_dir)) = real_manager("win-notify") else {
+        return;
+    };
+    for _ in 0..20 {
+        let (send, recv) = std::sync::mpsc::channel();
+        let watch = manager
+            .watch(std::sync::Arc::new(move |event| {
+                let _ = send.send(event.clone());
+            }))
+            .unwrap();
+        assert!(watch.is_active());
+        watch.stop();
+        while recv.try_recv().is_ok() {}
+        assert!(matches!(
+            recv.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
     }
 }

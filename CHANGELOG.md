@@ -5,6 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.4.0 (unreleased)
+
+### Breaking changes
+
+- Leases track a logical DNS intent and can change native targets. Resource
+  lists are snapshots. Updates can report accepted changes whose durable
+  publication or old-target cleanup still needs to finish.
+- The capability model distinguishes native, conditional and unsupported
+  split, routing-only and exclusive policies. Backend selection supports
+  automatic discovery, preference and a required backend.
+- The separate Debian classic resolvconf and Openresolv backends own unique
+  source records. Both verify generated policy. Openresolv also checks live
+  dnsmasq and Unbound forwarding paths on supported Linux installations.
+- Global and default macOS policies use session-owned synthetic supplemental
+  services. Named services are the explicit shared-settings path. Removed
+  primary-service pinning and the `/etc/resolver` writer.
+- Windows uses independent per-family settings and NRPT overlay resources.
+  Split-only policies leave ordinary adapter servers intact. A disabled
+  adapter with persistent DNS settings retains its recovery claims.
+- Persistent state uses journal schema 5. Resolve earlier claims with their
+  writing version before upgrading. Incompatible records are preserved.
+- Default features now enable each target's native backends. Seven backend
+  flags allow reduced builds. Linux file-only builds omit D-Bus and Netlink.
+
+### Reliability and validation
+
+- Added ownership-aware status, guarded resource transitions, observation
+  recovery and retryable release. Recovery rereads evidence under lock.
+- Linux now validates multipart routing snapshots and resubscribes after
+  event loss. D-Bus subscriptions track owner changes and bus replacement.
+- When NetworkManager delegates to systemd-resolved, automatic selection
+  prefers NetworkManager. Installation checks that resolved received the
+  servers and domain policy before claiming success.
+- BSD watches follow replaced resolver files and native source records with
+  kqueue. Direct file writes preserve unrelated resolver directives.
+- Recovery retries native propagation if a resolvconf record disappeared
+  before a failing withdrawal hook regenerated the resolver configuration.
+- Added native resolver tests with controlled DNS servers, feature-isolation
+  checks, a Windows Sandbox runner and downstream build measurements.
+
 ## [0.3.1]
 
 - systemd-resolved now preserves DNS server ports and TLS names when restoring

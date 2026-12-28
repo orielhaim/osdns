@@ -7,11 +7,18 @@
 //! skips are visible in CI.
 
 #![cfg(feature = "test-util")]
+#![cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "macos",
+    target_os = "windows"
+))]
 
 mod common;
 
 use common::*;
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd"))]
 use osdns::Error;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use osdns::InterfaceSelector;
@@ -34,7 +41,7 @@ use std::{
 };
 
 fn mutation_gate_open() -> bool {
-    std::env::var_os("OSDNS_ALLOW_SYSTEM_MUTATION").is_some()
+    std::env::var("OSDNS_ALLOW_SYSTEM_MUTATION").as_deref() == Ok("1")
 }
 
 fn pinned_manager(
@@ -73,15 +80,6 @@ fn resolvconf_binary() -> PathBuf {
     .map(PathBuf::from)
     .find(|path| path.is_file())
     .expect("openresolv resolvconf must be installed")
-}
-
-#[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
-fn resolvconf_owner_tag() -> String {
-    const NAMESPACE: u128 = 0x6f73_646e_7372_6573_6f6c_7600_0001;
-    let owner = "io.osdns.matrix";
-    let readable = owner;
-    let hash = uuid::Uuid::new_v5(&uuid::Uuid::from_u128(NAMESPACE), owner.as_bytes()).simple();
-    format!("{readable}-{hash}.osdns.global")
 }
 
 #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
@@ -133,27 +131,23 @@ fn active_nameserver() -> IpAddr {
 }
 
 #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
-struct BsdResolvconfTagGuard {
-    tag: String,
-}
+struct ForeignRecord(String);
 
 #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
-impl BsdResolvconfTagGuard {
-    fn new() -> Self {
-        let tag = resolvconf_owner_tag();
-        assert!(
-            !resolvconf_key_exists(&tag),
-            "test osdns key already exists"
-        );
-        Self { tag }
+impl ForeignRecord {
+    fn register() -> Self {
+        let tag = format!("eth17.other-{}", uuid::Uuid::new_v4().simple());
+        assert!(!resolvconf_key_exists(&tag));
+        run_resolvconf(&["-m", "17", "-a", &tag], Some(b"nameserver 192.0.2.251\n"));
+        Self(tag)
     }
 }
 
 #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
-impl Drop for BsdResolvconfTagGuard {
+impl Drop for ForeignRecord {
     fn drop(&mut self) {
         let _ = Command::new(resolvconf_binary())
-            .args(["-d", &self.tag, "-f"])
+            .args(["-f", "-d", &self.0])
             .output();
     }
 }
@@ -335,7 +329,7 @@ fn matrix_systemd_resolved_lifecycle() {
     }
     let injector = osdns::testing::FaultInjector::new();
     manager.install_fault_injector(injector.clone());
-    let resource = format!("linux:resolved:ifindex:{}", target.index)
+    let resource = format!("linux:link:ifindex:{}", target.index)
         .parse()
         .unwrap();
     for point in [
@@ -482,24 +476,27 @@ fn matrix_network_manager_lifecycle() {
             .unwrap()
             .unwrap()
             .path();
-        let mut legacy: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+        let valid = std::fs::read(&journal).unwrap();
+        let mut corrupted: serde_json::Value = serde_json::from_slice(&valid).unwrap();
         assert!(
-            legacy["identity"]["data"]
+            corrupted["identity"]["data"]["network-manager"]
                 .as_object_mut()
                 .unwrap()
                 .remove("bus_guid")
                 .is_some()
         );
-        let bytes = serde_json::to_vec(&legacy).unwrap();
+        let bytes = serde_json::to_vec(&corrupted).unwrap();
         std::fs::write(&journal, &bytes).unwrap();
-        assert!(matches!(&reopened.recover_stale().unwrap()[..],
-            [osdns::RecoveryOutcome::IdentityMismatch { resource: retained, .. }] if retained == &resource));
+        assert!(matches!(
+            reopened.recover_stale(),
+            Err(osdns::Error::JournalCorrupt(_))
+        ));
         assert_eq!(std::fs::read(&journal).unwrap(), bytes);
         assert_eq!(
             reopened.snapshot(&scope).unwrap().nameservers(),
             config.nameservers()
         );
+        std::fs::write(&journal, valid).unwrap();
         reopened.abandon_journal(&resource).unwrap();
         control_dbus(&control, "restart-nm-no-dns");
         assert!(matches!(
@@ -514,9 +511,11 @@ fn matrix_network_manager_lifecycle() {
         control_dbus(&control, "restart-nm-default");
         let stale = manager.apply(&config).unwrap();
         control_dbus(&control, "restart-service");
-        assert!(stale.update(&config).is_err());
+        // The service fixture replaced the kernel link. Restoration of
+        // the old lease must leave its replacement untouched.
+        assert_ne!(up_interface(&manager).unwrap().index, target.index);
+        stale.restore().unwrap();
         assert_eq!(manager.snapshot(&scope).unwrap(), before);
-        stale.abandon().unwrap();
     }
     assert_dbus_watch(&manager, &resource, &scope, |server| {
         let status = std::process::Command::new("nmcli")
@@ -540,16 +539,27 @@ fn assert_dbus_watch(
             let _ = sender.send((std::time::Instant::now(), event.clone()));
         }))
         .unwrap();
-    let changed = osdns::DnsEvent::ResourceChanged {
-        resource: resource.clone(),
+    let changed = || {
+        let target = up_interface(manager).expect("fixture recreated its link");
+        osdns::DnsEvent::ResourceChanged {
+            resource: format!("linux:link:ifindex:{}", target.index)
+                .parse()
+                .unwrap(),
+        }
     };
-    let wait = |after| {
+    let wait = |after, allow_aggregate| {
+        let changed = changed();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             let (delivered, event) = receiver
                 .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
                 .unwrap();
-            if delivered >= after && event == changed {
+            // Both daemons can signal only the aggregate DNS property. A
+            // restart must still deliver the authoritative per-link rescan.
+            if delivered >= after
+                && (event == changed
+                    || (allow_aggregate && event == osdns::DnsEvent::EffectiveConfigurationChanged))
+            {
                 break;
             }
         }
@@ -557,7 +567,7 @@ fn assert_dbus_watch(
     let verify_edit = |server| {
         let started = std::time::Instant::now();
         change(server);
-        wait(started);
+        wait(started, true);
         assert_eq!(
             manager.snapshot(scope).unwrap().nameservers(),
             &[ip(server)]
@@ -568,26 +578,26 @@ fn assert_dbus_watch(
     if let Some(control) = std::env::var_os("OSDNS_DBUS_TEST_CONTROL") {
         while receiver.try_recv().is_ok() {}
         let started = std::time::Instant::now();
-        control_dbus(&control, "hide-interface-scan");
-        control_dbus(&control, "restart-service");
+        control_dbus(&control, "stop-service");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while watch.is_active() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "watch stayed healthy during failed scan"
+                "watch stayed healthy with no service owner"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
         while let Ok((delivered, event)) = receiver.recv_timeout(Duration::from_millis(250)) {
             assert!(
-                delivered < started || event != changed,
-                "a failed scan emitted a resync event"
+                delivered < started
+                    || !matches!(event, osdns::DnsEvent::ResourceChanged { resource: ref found } if found == resource),
+                "a missing owner emitted a spurious resource event"
             );
             assert!(std::time::Instant::now() < deadline);
         }
         assert!(!watch.is_active());
-        control_dbus(&control, "restore-interface-scan");
-        wait(started);
+        control_dbus(&control, "start-service");
+        wait(started, false);
         assert!(watch.is_active());
         for (action, server) in [
             ("restart-service", "192.0.2.56"),
@@ -595,7 +605,7 @@ fn assert_dbus_watch(
         ] {
             let restarted = std::time::Instant::now();
             control_dbus(&control, action);
-            wait(restarted);
+            wait(restarted, false);
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while receiver.recv_timeout(Duration::from_millis(120)).is_ok() {
                 assert!(
@@ -636,7 +646,7 @@ fn matrix_resolvconf_lifecycle() {
         return;
     }
     let _guard = linux_resolvconf_guard();
-    let (manager, _state_dir) = match pinned_manager("matrix-resolvconf", BackendKind::Resolvconf) {
+    let (manager, _state_dir) = match pinned_manager("matrix-resolvconf", BackendKind::Openresolv) {
         Ok(pair) => pair,
         Err(Error::BackendUnavailable(_)) => {
             panic!("gate is open: openresolv must be installed on this VM")
@@ -644,9 +654,9 @@ fn matrix_resolvconf_lifecycle() {
         Err(error) => panic!("unexpected error: {error}"),
     };
     let capabilities = manager.capabilities().unwrap();
-    assert_eq!(capabilities.backend, BackendKind::Resolvconf);
+    assert_eq!(capabilities.backend, BackendKind::Openresolv);
     assert!(!capabilities.per_interface_dns);
-    assert!(!capabilities.split_dns);
+    assert!(!capabilities.split_dns.available());
     let scope = DnsScope::Global;
     let config = DnsConfig::builder(scope.clone())
         .nameserver(active_nameserver())
@@ -669,7 +679,7 @@ fn matrix_resolvconf_lifecycle() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn matrix_classic_resolvconf_is_rejected() {
+fn matrix_classic_is_not_openresolv() {
     if std::env::var_os("OSDNS_EXPECT_CLASSIC_RESOLVCONF").is_none() {
         return;
     }
@@ -677,7 +687,7 @@ fn matrix_classic_resolvconf_is_rejected() {
     let error = manager_for_backend(
         "io.osdns.classic-resolvconf",
         &state,
-        BackendKind::Resolvconf,
+        BackendKind::Openresolv,
         Duration::from_secs(10),
     )
     .unwrap_err();
@@ -702,7 +712,7 @@ fn matrix_openresolv_passthrough_is_rejected() {
         .unwrap_err();
     match error {
         Error::BackendUnavailable(detail) => assert!(
-            detail.contains("Openresolv"),
+            detail.to_lowercase().contains("resolv"),
             "passthrough rejection was not explicit: {detail}"
         ),
         error => panic!("unexpected error: {error}"),
@@ -730,7 +740,7 @@ fn matrix_direct_resolv_conf_lifecycle() {
     let capabilities = manager.capabilities().unwrap();
     assert_eq!(capabilities.backend, BackendKind::ResolvConfFile);
     assert!(!capabilities.per_interface_dns);
-    assert!(!capabilities.split_dns);
+    assert!(!capabilities.split_dns.available());
     let scope = DnsScope::Global;
     let config = DnsConfig::builder(scope.clone())
         .nameserver(ip("127.0.0.1"))
@@ -739,7 +749,6 @@ fn matrix_direct_resolv_conf_lifecycle() {
 
     let lease = match manager.apply(&config) {
         Ok(lease) => lease,
-        Err(Error::RequiresPrivilege(_)) => return,
         Err(error) => panic!("unexpected apply error: {error}"),
     };
     let content = std::fs::read("/etc/resolv.conf").unwrap();
@@ -769,12 +778,12 @@ fn matrix_bsd_detection_capabilities_and_resolver_limits() {
         .build()
         .expect("openresolv must own /etc/resolv.conf in this VM");
     let capabilities = manager.capabilities().unwrap();
-    assert_eq!(capabilities.backend, BackendKind::Resolvconf);
+    assert_eq!(capabilities.backend, BackendKind::Openresolv);
     assert!(capabilities.read);
     assert!(capabilities.global_dns);
     assert!(!capabilities.per_interface_dns);
     assert!(capabilities.search_domains);
-    assert!(!capabilities.split_dns);
+    assert!(!capabilities.split_dns.available());
     assert!(!capabilities.default_route);
     assert!(capabilities.watch);
     assert!(!capabilities.cache_flush);
@@ -810,7 +819,7 @@ fn matrix_bsd_custom_openresolv_state_is_refused() {
     let error = manager_for_backend(
         "io.osdns.custom-state",
         &state,
-        BackendKind::Resolvconf,
+        BackendKind::Openresolv,
         Duration::from_secs(10),
     )
     .unwrap_err();
@@ -824,9 +833,8 @@ fn matrix_bsd_openresolv_lifecycle_watch_and_external_modification() {
         return;
     }
     let _guard = bsd_system_guard();
-    let _tag = BsdResolvconfTagGuard::new();
     let original_live = std::fs::read("/etc/resolv.conf").unwrap();
-    let (manager, _state_dir) = pinned_manager("matrix-bsd-openresolv", BackendKind::Resolvconf)
+    let (manager, _state_dir) = pinned_manager("matrix-bsd-openresolv", BackendKind::Openresolv)
         .expect("construct openresolv backend");
     let scope = DnsScope::Global;
     let config = DnsConfig::builder(scope.clone())
@@ -845,8 +853,9 @@ fn matrix_bsd_openresolv_lifecycle_watch_and_external_modification() {
     assert!(
         resource
             .as_str()
-            .starts_with(&format!("{}:resolvconf:tag:", std::env::consts::OS))
+            .starts_with(&format!("{}:openresolv:tun0.osdns-", std::env::consts::OS))
     );
+    let owned_key = resource.as_str().rsplit(':').next().unwrap();
     let actual = manager.snapshot(&scope).unwrap();
     assert!(actual.nameservers().contains(&config.nameservers()[0]));
     assert!(
@@ -855,35 +864,31 @@ fn matrix_bsd_openresolv_lifecycle_watch_and_external_modification() {
             .contains(&config.search_domains()[0])
     );
     run_resolvconf(
-        &["-a", &resolvconf_owner_tag(), "-m", "0"],
+        &["-a", owned_key, "-m", "0"],
         Some(b"nameserver 192.0.2.250\n"),
     );
     wait_for_event(&receiver, resource.as_str());
     let failure = lease.restore().unwrap_err();
     assert!(failure.error.is_external_modification());
-    run_resolvconf(&["-d", &resolvconf_owner_tag(), "-f"], None);
+    run_resolvconf(&["-d", owned_key, "-f"], None);
     failure.lease.restore().unwrap();
-    assert!(!resolvconf_key_exists(&resolvconf_owner_tag()));
+    assert!(!resolvconf_key_exists(owned_key));
     assert_eq!(std::fs::read("/etc/resolv.conf").unwrap(), original_live);
     watch.stop();
 }
 
 #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
 #[test]
-fn matrix_bsd_openresolv_restores_preexisting_key_and_metric() {
+fn matrix_bsd_openresolv_preserves_other_keys_and_metrics() {
     if !mutation_gate_open() {
         return;
     }
     let _guard = bsd_system_guard();
-    let _tag = BsdResolvconfTagGuard::new();
     let original_live = std::fs::read("/etc/resolv.conf").unwrap();
-    run_resolvconf(
-        &["-a", &resolvconf_owner_tag(), "-m", "17"],
-        Some(b"nameserver 192.0.2.251\n"),
-    );
-    assert_eq!(metric_for_tag(&resolvconf_owner_tag()), Some(17));
+    let foreign = ForeignRecord::register();
+    assert_eq!(metric_for_tag(&foreign.0), Some(17));
     let (manager, _state_dir) =
-        pinned_manager("matrix-bsd-existing", BackendKind::Resolvconf).unwrap();
+        pinned_manager("matrix-bsd-existing", BackendKind::Openresolv).unwrap();
     let active = active_nameserver();
     let config = DnsConfig::builder(DnsScope::Global)
         .nameserver(active)
@@ -898,7 +903,7 @@ fn matrix_bsd_openresolv_restores_preexisting_key_and_metric() {
         .to_vec();
     assert!(restored_nameservers.contains(&ip("192.0.2.251")));
     assert!(restored_nameservers.contains(&active));
-    assert_eq!(metric_for_tag(&resolvconf_owner_tag()), Some(17));
+    assert_eq!(metric_for_tag(&foreign.0), Some(17));
     let restored_live = std::fs::read("/etc/resolv.conf").unwrap();
     let restored_text = String::from_utf8_lossy(&restored_live);
     for line in String::from_utf8_lossy(&original_live).lines() {
@@ -923,7 +928,7 @@ fn bsd_openresolv_child_process_helper() {
     let manager = manager_for_backend(
         "io.osdns.matrix",
         std::path::Path::new(&state),
-        BackendKind::Resolvconf,
+        BackendKind::Openresolv,
         Duration::from_secs(30),
     )
     .unwrap();
@@ -931,8 +936,12 @@ fn bsd_openresolv_child_process_helper() {
         .nameserver(ip(&server))
         .build()
         .unwrap();
-    let _lease = manager.apply(&config).unwrap();
-    std::fs::write(PathBuf::from(state).join("bsd-child-applied"), b"").unwrap();
+    let lease = manager.apply(&config).unwrap();
+    std::fs::write(
+        PathBuf::from(state).join("bsd-child-applied"),
+        lease.resources()[0].as_str().rsplit(':').next().unwrap(),
+    )
+    .unwrap();
     std::process::exit(0);
 }
 
@@ -943,7 +952,6 @@ fn matrix_bsd_openresolv_crash_recovery() {
         return;
     }
     let _guard = bsd_system_guard();
-    let _tag = BsdResolvconfTagGuard::new();
     let original_live = std::fs::read("/etc/resolv.conf").unwrap();
     let state = temp_dir("matrix-bsd-recovery");
     let server = active_nameserver().to_string();
@@ -971,7 +979,7 @@ fn matrix_bsd_openresolv_crash_recovery() {
     let manager = manager_for_backend(
         "io.osdns.matrix",
         &state,
-        BackendKind::Resolvconf,
+        BackendKind::Openresolv,
         Duration::from_secs(30),
     )
     .unwrap();
@@ -981,7 +989,9 @@ fn matrix_bsd_openresolv_crash_recovery() {
         matches!(outcomes[0], osdns::RecoveryOutcome::Restored { .. }),
         "{outcomes:?}"
     );
-    assert!(!resolvconf_key_exists(&resolvconf_owner_tag()));
+    assert!(!resolvconf_key_exists(
+        &std::fs::read_to_string(ready).unwrap()
+    ));
     assert_eq!(std::fs::read("/etc/resolv.conf").unwrap(), original_live);
 }
 
@@ -1148,23 +1158,42 @@ fn matrix_windows_ip_helper_and_nrpt_lifecycle(#[case] servers: &[&str]) {
         Ok(lease) => lease,
         Err(error) => panic!("unexpected apply error: {error}"),
     };
-    // One interface resource plus one NRPT rule resource.
-    assert_eq!(lease.resources().len(), 2, "{:?}", lease.resources());
+    // A search policy uses one field on each stack plus an independent
+    // NRPT rule. The adapter's default servers must remain unchanged.
+    let resources = lease.resources();
+    assert_eq!(resources.len(), 3, "{resources:?}");
     assert!(
-        lease.resources()[1].as_str().starts_with("windows:nrpt:"),
-        "NRPT must be its own resource: {:?}",
-        lease.resources()
+        resources[0..2]
+            .iter()
+            .all(|r| r.as_str().ends_with(":search"))
+    );
+    assert_eq!(
+        lease.ownership(&resources[2]),
+        Some(osdns::Ownership::Overlay)
     );
     let snapshot = manager.snapshot(&scope).unwrap();
-    assert_eq!(snapshot.nameservers(), config.nameservers());
+    assert_eq!(snapshot.nameservers(), before.nameservers());
     assert_eq!(snapshot.search_domains(), config.search_domains());
+    // Exercise an adapter default without installing a system-wide root
+    // rule on the CI machine.
+    let adapter = DnsConfig::builder(scope.clone())
+        .nameservers(servers.iter().map(|server| ip(server)))
+        .build()
+        .unwrap();
+    lease.update(&adapter).unwrap();
+    assert_eq!(
+        manager.snapshot(&scope).unwrap().nameservers(),
+        adapter.nameservers()
+    );
+    lease.update(&config).unwrap();
+    assert_eq!(manager.snapshot(&scope).unwrap(), snapshot);
     lease.restore().unwrap();
     assert_eq!(manager.snapshot(&scope).unwrap(), before);
 }
 
 #[test]
 #[cfg(target_os = "macos")]
-fn matrix_macos_system_configuration_and_resolver_files() {
+fn matrix_macos_synthetic_service() {
     if !mutation_gate_open() {
         return;
     }
@@ -1182,20 +1211,14 @@ fn matrix_macos_system_configuration_and_resolver_files() {
 
     let lease = match manager.apply(&config) {
         Ok(lease) => lease,
-        Err(Error::RequiresPrivilege(_)) => return,
         Err(error) => panic!("unexpected apply error: {error}"),
     };
-    // Split-only configurations own only the scoped resolver resource and
-    // leave the service DNS state untouched (minimal ownership).
     assert_eq!(lease.resources().len(), 1);
-    let resolver_resource = &lease.resources()[0];
-    assert!(
-        resolver_resource
-            .as_str()
-            .starts_with("macos:resolver:matrix.test"),
-        "{resolver_resource:?}"
-    );
-    assert!(std::path::Path::new("/etc/resolver/matrix.test").is_file());
+    assert!(lease.resources()[0].as_str().starts_with("macos:service:"));
+    assert!(matches!(
+        lease.status(),
+        osdns::LeaseStatus::Installed(osdns::Verification::ResolverOrder)
+    ));
+    assert!(manager.recover_stale().unwrap().is_empty());
     lease.restore().unwrap();
-    assert!(!std::path::Path::new("/etc/resolver/matrix.test").exists());
 }

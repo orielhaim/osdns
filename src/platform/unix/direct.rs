@@ -10,9 +10,28 @@ use crate::interface::InterfaceInfo;
 use crate::normalize::NormalizedConfig;
 use crate::ownership::ResourceId;
 use crate::platform::text_config::{build_resolv_conf_content, parse_resolv_conf_content};
-use crate::platform::unix::{ResourceMapper, WatchDirectory};
+use crate::platform::unix::ResourceMapper;
 use crate::platform::{Backend, PlatformSnapshot, SnapshotData};
 use crate::watch::{WatchCallback, WatchHandle};
+
+/// Replace just the libc DNS inputs. Preserve comments, options, sortlist,
+/// and other directives byte-for-byte, including non-UTF8 comments.
+fn overlay(current: &[u8], plan: &NormalizedConfig) -> Vec<u8> {
+    let mut bytes = build_resolv_conf_content(plan);
+    for line in current.split_inclusive(|&b| b == b'\n') {
+        let directive = line
+            .trim_ascii_start()
+            .split(|b| b.is_ascii_whitespace())
+            .next()
+            .unwrap_or_default();
+        if !matches!(directive, b"nameserver" | b"search" | b"domain") {
+            bytes.extend_from_slice(line);
+        }
+    }
+    bytes
+}
+
+use super::stamp::FileStamp;
 
 pub(crate) trait DirectPolicy: Send + Sync {
     fn check_usable(&self, path: &Path) -> Result<()>;
@@ -24,7 +43,7 @@ pub(crate) trait DirectPolicy: Send + Sync {
         metadata: Option<&DirectFileMetadata>,
         restore_modified_time: bool,
         verify_expected: &dyn Fn() -> Result<()>,
-    ) -> Result<()>;
+    ) -> Result<std::fs::File>;
     fn metadata_equivalent(
         &self,
         left: Option<&DirectFileMetadata>,
@@ -36,7 +55,6 @@ pub(crate) trait DirectPolicy: Send + Sync {
         after: Option<&DirectFileMetadata>,
     ) -> bool;
     fn list_interfaces(&self) -> Result<Vec<InterfaceInfo>>;
-    fn watch_directory(&self) -> WatchDirectory;
     fn validate_plan(&self, plan: &NormalizedConfig) -> Result<()>;
     fn resource(&self) -> &ResourceId;
 }
@@ -69,6 +87,7 @@ pub(crate) struct FileTime {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DirectSnapshot {
+    stamp: Option<FileStamp>,
     pub(crate) content: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) metadata: Option<DirectFileMetadata>,
@@ -76,14 +95,16 @@ pub(crate) struct DirectSnapshot {
 
 impl DirectSnapshot {
     pub(crate) fn validate(&self) -> Result<()> {
-        let valid = match (&self.content, &self.metadata) {
-            (None, None) => true,
-            (Some(_), Some(metadata)) => metadata
-                .modified
-                .as_ref()
-                .is_none_or(|time| time.nanoseconds < 1_000_000_000),
-            _ => false,
-        };
+        let valid = self.stamp.as_ref().is_none_or(FileStamp::valid)
+            && self.stamp.is_some() == self.content.is_some()
+            && match (&self.content, &self.metadata) {
+                (None, None) => true,
+                (Some(_), Some(metadata)) => metadata
+                    .modified
+                    .as_ref()
+                    .is_none_or(|time| time.nanoseconds < 1_000_000_000),
+                _ => false,
+            };
         if valid {
             Ok(())
         } else {
@@ -125,6 +146,7 @@ impl DirectResolvConf {
             Ok(file) => file.into(),
             Err(rustix::io::Errno::NOENT) => {
                 return Ok(DirectSnapshot {
+                    stamp: None,
                     content: None,
                     metadata: None,
                 });
@@ -149,10 +171,9 @@ impl DirectResolvConf {
             ));
         }
         let after = file.metadata()?;
-        use std::os::unix::fs::MetadataExt;
         if before.len() != after.len()
-            || before.modified()? != after.modified()?
-            || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
+            || FileStamp::from(&before) != FileStamp::from(&after)
+            || FileStamp::from(&after) != FileStamp::from(&std::fs::symlink_metadata(&self.path)?)
             || metadata != self.policy.metadata(&file)?
         {
             return Err(Error::ResourcePlatform {
@@ -162,16 +183,22 @@ impl DirectResolvConf {
             });
         }
         Ok(DirectSnapshot {
+            stamp: Some(FileStamp::from(&after)),
             content: Some(content),
             metadata: Some(metadata),
         })
     }
 
-    fn apply_snapshot(&self, current: &DirectSnapshot, plan: &NormalizedConfig) -> Result<()> {
-        let desired = build_resolv_conf_content(plan);
-        self.write_content(&desired, current, false, current)?;
+    fn apply_snapshot(
+        &self,
+        current: &DirectSnapshot,
+        plan: &NormalizedConfig,
+    ) -> Result<DirectSnapshot> {
+        let desired = overlay(current.content.as_deref().unwrap_or_default(), plan);
+        let published = self.write_content(&desired, current, false, current)?;
         let observed = self.read_current()?;
-        let preserved = observed.content.as_deref() == Some(desired.as_slice())
+        let preserved = observed.stamp == Some(FileStamp::from(&published.metadata()?))
+            && observed.content.as_deref() == Some(desired.as_slice())
             && self
                 .policy
                 .mutation_metadata_preserved(current.metadata.as_ref(), observed.metadata.as_ref());
@@ -187,7 +214,7 @@ impl DirectResolvConf {
                 message: detail.to_string(),
             });
         }
-        Ok(())
+        Ok(observed)
     }
 
     fn verify_expected(&self, expected: &DirectSnapshot) -> Result<()> {
@@ -206,7 +233,7 @@ impl DirectResolvConf {
         snapshot: &DirectSnapshot,
         restore_modified_time: bool,
         expected: &DirectSnapshot,
-    ) -> Result<()> {
+    ) -> Result<std::fs::File> {
         self.policy.check_usable(&self.path)?;
         self.policy.write(
             &self.path,
@@ -217,19 +244,19 @@ impl DirectResolvConf {
         )
     }
 
-    fn to_platform(&self, snapshot: &DirectSnapshot) -> PlatformSnapshot {
+    fn to_platform(&self, snapshot: DirectSnapshot) -> PlatformSnapshot {
         PlatformSnapshot::new(
             BackendKind::ResolvConfFile,
             self.resource.clone(),
-            SnapshotData::ResolvConfFile(snapshot.clone()),
+            SnapshotData::ResolvConfFile(snapshot),
         )
     }
 
-    fn from_platform(snapshot: &PlatformSnapshot) -> Result<DirectSnapshot> {
+    fn from_platform(snapshot: &PlatformSnapshot) -> Result<&DirectSnapshot> {
         match &snapshot.data {
             SnapshotData::ResolvConfFile(data) => {
                 data.validate()?;
-                Ok(data.clone())
+                Ok(data)
             }
             _ => Err(Error::JournalCorrupt(
                 "resolv.conf snapshot has the wrong backend data".to_string(),
@@ -261,6 +288,7 @@ fn capabilities() -> Capabilities {
         .with_split_dns(false)
         .with_watch(true)
         .with_cache_flush(false)
+        .with_ownership_identity(crate::OwnershipIdentity::Durable)
         .with_resource_binding(ResourceBinding::PreflightOnly)
 }
 
@@ -273,13 +301,14 @@ impl Backend for DirectResolvConf {
         self.caps.clone()
     }
 
-    fn resolve_resources(
-        &self,
-        scope: &DnsScope,
-        _plan: &NormalizedConfig,
-    ) -> Result<Vec<ResourceId>> {
+    fn current_capabilities(&self) -> Result<Capabilities> {
+        self.policy.check_usable(&self.path)?;
+        Ok(self.capabilities())
+    }
+
+    fn primary_resource(&self, scope: &DnsScope) -> Result<ResourceId> {
         match scope {
-            DnsScope::Global => Ok(vec![self.resource.clone()]),
+            DnsScope::Global => Ok(self.resource.clone()),
             DnsScope::Interface(_) => Err(Error::unsupported(
                 BackendKind::ResolvConfFile,
                 "per-interface DNS is not representable in /etc/resolv.conf",
@@ -307,7 +336,7 @@ impl Backend for DirectResolvConf {
     }
 
     fn capture(&self, _resource: &ResourceId) -> Result<PlatformSnapshot> {
-        Ok(self.to_platform(&self.read_current()?))
+        Ok(self.to_platform(self.read_current()?))
     }
 
     fn apply_bound(
@@ -324,13 +353,16 @@ impl Backend for DirectResolvConf {
                 ));
             }
             let expected = Self::from_platform(expected)?;
-            self.verify_expected(&expected)?;
+            self.verify_expected(expected)?;
             Ok(expected)
         })();
         match preparation {
-            Ok(expected) => crate::platform::MutationAttempt::from_apply_result(
-                self.apply_snapshot(&expected, plan),
-            ),
+            Ok(expected) => match self.apply_snapshot(expected, plan) {
+                Ok(snapshot) => crate::platform::MutationAttempt::Performed {
+                    produced: Some(self.to_platform(snapshot)),
+                },
+                Err(error) => crate::platform::MutationAttempt::from_apply_result(Err(error)),
+            },
             Err(error) => crate::platform::MutationAttempt::Rejected { error },
         }
     }
@@ -353,19 +385,25 @@ impl Backend for DirectResolvConf {
             }
             let expected = Self::from_platform(expected)?;
             let target = Self::from_platform(target)?;
-            self.verify_expected(&expected)?;
+            self.verify_expected(expected)?;
             Ok((expected, target))
         })();
         match preparation {
             Ok((expected, target)) => {
-                let result = match target.content.as_deref() {
-                    Some(content) => self.write_content(content, &target, true, &expected),
-                    None => self
-                        .verify_expected(&expected)
-                        .and_then(|()| self.remove_current()),
-                };
+                let result = (|| {
+                    if let Some(content) = target.content.as_deref() {
+                        let file = self.write_content(content, target, true, expected)?;
+                        let mut restored = target.clone();
+                        restored.stamp = Some(FileStamp::from(&file.metadata()?));
+                        Ok(Some(self.to_platform(restored)))
+                    } else {
+                        self.verify_expected(expected)?;
+                        self.remove_current()?;
+                        Ok(None)
+                    }
+                })();
                 match result {
-                    Ok(()) => crate::platform::MutationAttempt::Performed { produced: None },
+                    Ok(produced) => crate::platform::MutationAttempt::Performed { produced },
                     Err(error) => crate::platform::MutationAttempt::Indeterminate {
                         error,
                         produced: None,
@@ -374,6 +412,10 @@ impl Backend for DirectResolvConf {
             }
             Err(error) => crate::platform::MutationAttempt::Rejected { error },
         }
+    }
+
+    fn proves_current(&self, proof: &PlatformSnapshot, current: &PlatformSnapshot) -> bool {
+        proof == current
     }
 
     fn equivalent(&self, a: &PlatformSnapshot, b: &PlatformSnapshot) -> bool {
@@ -392,16 +434,20 @@ impl Backend for DirectResolvConf {
         let Ok(current) = Self::from_platform(snapshot) else {
             return false;
         };
-        current.content.as_deref() == Some(build_resolv_conf_content(plan).as_slice())
+        current
+            .content
+            .as_deref()
+            .is_some_and(|bytes| bytes == overlay(bytes, plan))
     }
 
-    fn validate_plan(&self, _scope: &DnsScope, plan: &NormalizedConfig) -> Result<()> {
-        self.policy.validate_plan(plan)
+    fn validate_plan(&self, intent: &DnsConfig, _: &Capabilities) -> Result<()> {
+        self.policy.validate_plan(&intent.policy)
     }
 
-    fn public_state(&self, snapshot: &PlatformSnapshot, scope: &DnsScope) -> Result<DnsConfig> {
+    fn snapshot(&self, scope: &DnsScope) -> Result<DnsConfig> {
+        let snapshot = &self.primary_snapshot(scope)?;
         let snapshot = Self::from_platform(snapshot)?;
-        let Some(bytes) = snapshot.content else {
+        let Some(bytes) = snapshot.content.as_deref() else {
             return Ok(DnsConfig::from_parts(
                 scope.clone(),
                 Vec::new(),
@@ -410,11 +456,11 @@ impl Backend for DirectResolvConf {
                 None,
             ));
         };
-        let (nameservers, search) = parse_resolv_conf_content(&bytes)?;
+        let live = parse_resolv_conf_content(bytes)?;
         Ok(DnsConfig::from_parts(
             scope.clone(),
-            nameservers,
-            search,
+            live.nameservers,
+            live.search,
             Vec::new(),
             None,
         ))
@@ -440,17 +486,7 @@ impl Backend for DirectResolvConf {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("/etc"));
-        #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
-        let watch_paths = vec![parent, self.path.clone()];
-        #[cfg(not(any(target_os = "freebsd", target_os = "netbsd")))]
-        let watch_paths = vec![parent];
-        (self.policy.watch_directory())(
-            BackendKind::ResolvConfFile,
-            &watch_paths,
-            vec![self.resource.clone()],
-            mapper,
-            callback,
-        )
+        super::watch_directories(BackendKind::ResolvConfFile, &[parent], mapper, callback)
     }
 }
 
@@ -458,8 +494,6 @@ impl Backend for DirectResolvConf {
 mod tests {
     use super::*;
     use crate::platform::MutationAttempt;
-    use crate::platform::unix::ResourceMapper;
-    use crate::watch::{WatchCallback, WatchHandle};
     use std::sync::Mutex;
 
     struct MetadataChangingPolicy {
@@ -489,11 +523,11 @@ mod tests {
             _metadata: Option<&DirectFileMetadata>,
             _restore_modified_time: bool,
             verify_expected: &dyn Fn() -> Result<()>,
-        ) -> Result<()> {
+        ) -> Result<std::fs::File> {
             verify_expected()?;
             std::fs::write(path, content)?;
             *self.mode.lock().unwrap() = 0o600;
-            Ok(())
+            Ok(std::fs::File::open(path)?)
         }
 
         fn metadata_equivalent(
@@ -516,10 +550,6 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn watch_directory(&self) -> WatchDirectory {
-            unsupported_watch
-        }
-
         fn validate_plan(&self, _plan: &NormalizedConfig) -> Result<()> {
             Ok(())
         }
@@ -529,17 +559,19 @@ mod tests {
         }
     }
 
-    fn unsupported_watch(
-        _backend: BackendKind,
-        _paths: &[PathBuf],
-        _resources: Vec<ResourceId>,
-        _mapper: ResourceMapper,
-        _callback: WatchCallback,
-    ) -> Result<WatchHandle> {
-        Err(Error::unsupported(
-            BackendKind::ResolvConfFile,
-            "test direct policy does not support watching",
-        ))
+    #[test]
+    fn overlay_preserves_unrelated_directives_and_is_idempotent() {
+        let original = b"# note\n  nameserver 192.0.2.1\ndomain old.test\noptions ndots:3 timeout:1\nsortlist 10.0.0.0\n# \xff";
+        let plan = NormalizedConfig {
+            nameservers: vec!["192.0.2.2".parse().unwrap()],
+            ..Default::default()
+        };
+        let applied = overlay(original, &plan);
+        assert_eq!(
+            applied,
+            b"nameserver 192.0.2.2\n# note\noptions ndots:3 timeout:1\nsortlist 10.0.0.0\n# \xff"
+        );
+        assert_eq!(applied, overlay(&applied, &plan));
     }
 
     #[test]

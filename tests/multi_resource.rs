@@ -1,6 +1,5 @@
 //! Multi-resource lease tests: a single lease spanning a service resource
-//! plus one resolver resource per routing domain, mirroring the macOS backend
-//! shape, driven through the fake backend.
+//! plus one resolver resource per routing domain on the fake backend.
 
 #![cfg(feature = "test-util")]
 

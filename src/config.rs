@@ -5,17 +5,7 @@ use crate::capability::Capabilities;
 use crate::error::{Error, Result};
 use crate::normalize::{DnsSuffix, NormalizedConfig};
 
-/// Selects the target of a DNS configuration operation.
-///
-/// - [`DnsScope::Global`] addresses system-wide DNS state. Only backends with
-///   [`Capabilities::global_dns`](crate::Capabilities) support it (Linux
-///   Openresolv/direct, macOS, and the BSD backends); Windows rejects it with
-///   [`Error::Unsupported`](crate::Error).
-/// - [`DnsScope::Interface`] addresses one interface's DNS state. Requires
-///   [`Capabilities::per_interface_dns`](crate::Capabilities).
-///
-/// The scope also determines which [`ResourceId`](crate::ResourceId)s a
-/// [`DnsManager::apply`](crate::DnsManager::apply) call locks and journals.
+/// The caller's target, resolved afresh when the topology changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DnsScope {
@@ -27,18 +17,15 @@ pub enum DnsScope {
 
 /// Selects an interface within [`DnsScope::Interface`].
 ///
-/// Names and indexes are convenience selectors resolved by the backend at
-/// apply time. The lease separately records backend-native incarnation
-/// evidence; Linux names and ifindices are never treated as durable proof.
-/// On Linux, `Default` selects lowest-metric main-table default routes; policy
-/// tables and split routes are excluded. Windows includes interface metrics.
-/// Conflicting address-family or equal-cost output interfaces require an explicit
-/// selector. On other platforms, `Default` resolves to the backend's notion of
-/// the primary interface (default route on Linux, primary service on macOS).
-/// macOS rejects [`InterfaceSelector::Index`] with
-/// [`Error::InvalidConfig`](crate::Error); use `Default` or `Name` there.
-/// Openresolv, direct `/etc/resolv.conf`, and the BSD backends reject
-/// interface scopes because their DNS records are global-only.
+/// Use [`InterfaceSelector::Default`] or a name to follow changes via
+/// [`crate::Lease::refresh`] or [`crate::ConflictPolicy::Enforce`]. An index
+/// pins the original incarnation. Linux resolves lowest-metric unicast
+/// defaults in the main table. Windows includes interface metrics. Conflicting
+/// routes across address families or equal-cost choices require an explicit
+/// interface. On macOS, `Default` uses the same synthetic policy as
+/// [`DnsScope::Global`]. Use `Name` for a shared physical service. macOS
+/// rejects numeric selectors. Source-record and direct file backends accept
+/// only [`DnsScope::Global`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InterfaceSelector {
@@ -50,47 +37,29 @@ pub enum InterfaceSelector {
     Name(OsString),
 }
 
-/// A validated DNS configuration request or observed state.
-///
-/// Construct via [`DnsConfig::builder`]; [`DnsConfigBuilder::build`] rejects
-/// unspecified nameservers, malformed domains, routing domains on a global
-/// scope, and `default_route` on a global scope with
-/// [`Error::InvalidConfig`](crate::Error). Backends may additionally reject
-/// configurations they cannot represent (see [`crate::Capabilities`]) - this
-/// is checked by [`DnsManager::validate`](crate::DnsManager::validate) and
-/// again inside [`DnsManager::apply`](crate::DnsManager::apply) before any
-/// mutation.
-///
-/// `DnsConfig` is a plain value: cloning is cheap, it borrows nothing, and it
-/// holds no OS resources. Passing it to `apply` copies the desired semantics
-/// into the journal; later mutating the value has no effect on live leases.
-/// Use [`DnsManager::snapshot`](crate::DnsManager::snapshot) to read current
-/// state back into this form.
-///
-/// # Example
-///
-/// ```
-/// # use osdns::{DnsConfig, DnsScope, InterfaceSelector};
-/// let config = DnsConfig::builder(DnsScope::Interface(InterfaceSelector::Default))
-///     .nameserver("127.0.0.1".parse().unwrap())
-///     .routing_domain("corp.example")
-///     .build()?;
-/// # Ok::<(), osdns::Error>(())
-/// ```
+/// Selection policy within the native resolver. Neither option controls network traffic.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Preference {
+    /// Prefer the requested upstreams. Other resolvers may still participate.
+    #[default]
+    Preferred,
+    /// Exclude competing inputs from the managed resolver's output.
+    /// Unsupported backends must reject this request before writing.
+    Exclusive,
+}
+
+/// A DNS intent. Routing suffixes do not imply search suffixes.
+/// A nonempty routing list selects split DNS unless it includes the root
+/// or the caller also requests the default route. Apply independent intents
+/// for policies that use different sets of servers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsConfig {
     scope: DnsScope,
-    nameservers: Vec<IpAddr>,
-    search_domains: Vec<DnsSuffix>,
-    routing_domains: Vec<DnsSuffix>,
-    default_route: Option<bool>,
+    pub(crate) policy: NormalizedConfig,
 }
 
 impl DnsConfig {
-    /// Starts building a configuration for `scope`.
-    ///
-    /// No validation happens here; errors surface at
-    /// [`DnsConfigBuilder::build`].
+    /// Builds an intent for this system or an interface.
     pub fn builder(scope: DnsScope) -> DnsConfigBuilder {
         DnsConfigBuilder::new(scope)
     }
@@ -105,53 +74,55 @@ impl DnsConfig {
     ) -> Self {
         Self {
             scope,
-            nameservers,
-            search_domains,
-            routing_domains,
-            default_route,
+            policy: NormalizedConfig {
+                nameservers,
+                search_domains,
+                routing_domains,
+                default_route,
+                ..Default::default()
+            },
         }
     }
 
-    /// The scope this configuration targets.
+    /// The original logical target.
     pub fn scope(&self) -> &DnsScope {
         &self.scope
     }
 
-    /// Nameservers, in preference order. Empty means "no nameservers".
+    /// Upstreams in caller-specified order.
     pub fn nameservers(&self) -> &[IpAddr] {
-        &self.nameservers
+        &self.policy.nameservers
     }
 
-    /// Search domains.
+    /// Suffixes to append during unqualified lookups.
     pub fn search_domains(&self) -> &[DnsSuffix] {
-        &self.search_domains
+        &self.policy.search_domains
     }
 
-    /// Routing domains (split DNS). Only valid with an interface scope and
-    /// only on backends with [`Capabilities::split_dns`](crate::Capabilities);
-    /// otherwise [`DnsManager::apply`](crate::DnsManager::apply) returns
-    /// [`Error::Unsupported`](crate::Error). The root domain (`.`) selects
-    /// the default route on backends that support it; macOS rejects it -
-    /// use [`DnsConfigBuilder::default_route`] there.
-    ///
-    /// Semantics: `nameservers` are the resolver endpoints owned by this
-    /// configuration and `routing_domains` are the names routed to them.
-    /// With non-empty routing domains and `default_route != Some(true)`,
-    /// unrelated DNS stays outside the overlay on backends with true split
-    /// DNS; backends own only the scoped resources needed (minimal
-    /// ownership).
+    /// Domains to forward to the upstreams, independently of the search list.
     pub fn routing_domains(&self) -> &[DnsSuffix] {
-        &self.routing_domains
+        &self.policy.routing_domains
     }
 
-    /// Whether this interface should be the default route for DNS.
-    /// Only valid with an interface scope; `None` means preserve / leave
-    /// unspecified and never implicitly `false`. Requires
-    /// [`Capabilities::default_route`](crate::Capabilities); otherwise
-    /// validation fails with [`Error::Unsupported`](crate::Error) before
-    /// any mutation.
+    /// Whether unrelated names should stay outside the routing overlay.
+    pub fn is_split_only(&self) -> bool {
+        self.policy.is_split_only()
+    }
+
+    /// Explicit default participation. A split-only policy excludes unrelated
+    /// queries on links with a native default-route switch.
     pub fn default_route(&self) -> Option<bool> {
-        self.default_route
+        self.policy.default_route
+    }
+
+    /// How the policy competes with other resolver inputs.
+    pub fn preference(&self) -> Preference {
+        self.policy.preference
+    }
+
+    /// Explicit resolver order, lower numbers first.
+    pub fn priority(&self) -> Option<u32> {
+        self.policy.priority
     }
 }
 
@@ -179,6 +150,8 @@ pub struct DnsConfigBuilder {
     search_domains: Vec<String>,
     routing_domains: Vec<String>,
     default_route: Option<bool>,
+    preference: Preference,
+    priority: Option<u32>,
 }
 
 impl DnsConfigBuilder {
@@ -189,6 +162,8 @@ impl DnsConfigBuilder {
             search_domains: Vec::new(),
             routing_domains: Vec::new(),
             default_route: None,
+            preference: Preference::Preferred,
+            priority: None,
         }
     }
 
@@ -242,23 +217,37 @@ impl DnsConfigBuilder {
         self
     }
 
-    /// Sets the default-route flag for an interface scope.
-    ///
-    /// Rejected at build time on a global scope.
+    /// Requests participation in default resolution in addition to any routing domains.
     pub fn default_route(mut self, enabled: bool) -> Self {
         self.default_route = Some(enabled);
         self
     }
 
-    /// Validates and builds the configuration.
-    ///
-    /// Returns [`Error::InvalidConfig`] for unspecified nameservers,
-    /// unparsable domains, routing domains or `default_route` on a global
-    /// scope. Backend capability checks happen later in
-    /// [`DnsManager::validate`](crate::DnsManager::validate) and
-    /// [`DnsManager::apply`](crate::DnsManager::apply).
+    /// Requests preferred or exclusive participation in the native resolver.
+    pub fn preference(mut self, preference: Preference) -> Self {
+        self.preference = preference;
+        self
+    }
+
+    /// Requests a native resolver order. Lower values have higher priority.
+    pub fn priority(mut self, priority: u32) -> Self {
+        self.priority = Some(priority);
+        self
+    }
+
+    /// Canonicalizes and deduplicates addresses and suffixes, preserving order.
     pub fn build(self) -> Result<DnsConfig> {
-        let mut nameservers = Vec::new();
+        fn suffixes(input: Vec<String>) -> Result<Vec<DnsSuffix>> {
+            let mut output = Vec::with_capacity(input.len());
+            for raw in input {
+                let suffix = DnsSuffix::parse(&raw)?;
+                if !output.contains(&suffix) {
+                    output.push(suffix);
+                }
+            }
+            Ok(output)
+        }
+        let mut nameservers = Vec::with_capacity(self.nameservers.len());
         for ip in self.nameservers {
             if ip.is_unspecified() {
                 return Err(Error::invalid_config(format_args!(
@@ -269,91 +258,69 @@ impl DnsConfigBuilder {
                 nameservers.push(ip);
             }
         }
-        let mut search_domains = Vec::new();
-        for domain in &self.search_domains {
-            let suffix = DnsSuffix::parse(domain)?;
-            if !search_domains.contains(&suffix) {
-                search_domains.push(suffix);
-            }
+        let search_domains = suffixes(self.search_domains)?;
+        let routing_domains = suffixes(self.routing_domains)?;
+        if search_domains.iter().any(DnsSuffix::is_root) {
+            return Err(Error::invalid_config("the root is not a search suffix"));
         }
-        let mut routing_domains = Vec::new();
-        for domain in &self.routing_domains {
-            let suffix = DnsSuffix::parse(domain)?;
-            if !routing_domains.contains(&suffix) {
-                routing_domains.push(suffix);
-            }
+        if self.default_route == Some(false) && routing_domains.iter().any(DnsSuffix::is_root) {
+            return Err(Error::invalid_config(
+                "the root route conflicts with default_route(false)",
+            ));
         }
-        match self.scope {
-            DnsScope::Global => {
-                if !routing_domains.is_empty() {
-                    return Err(Error::invalid_config(
-                        "routing domains are only valid with an interface scope",
-                    ));
-                }
-                if self.default_route.is_some() {
-                    return Err(Error::invalid_config(
-                        "default_route is only valid with an interface scope",
-                    ));
-                }
-            }
-            DnsScope::Interface(_) => {}
+        if !routing_domains.is_empty() && nameservers.is_empty() {
+            return Err(Error::invalid_config(
+                "routing domains require at least one nameserver",
+            ));
         }
         Ok(DnsConfig {
             scope: self.scope,
-            nameservers,
-            search_domains,
-            routing_domains,
-            default_route: self.default_route,
+            policy: NormalizedConfig {
+                nameservers,
+                search_domains,
+                routing_domains,
+                default_route: self.default_route,
+                preference: self.preference,
+                priority: self.priority,
+            },
         })
     }
 }
 
-/// Validates `config` against backend capabilities and produces the
-/// normalized form used by the transaction engine. Runs before any mutation.
-pub(crate) fn validate_against(
-    config: &DnsConfig,
-    caps: &Capabilities,
-) -> Result<NormalizedConfig> {
+/// Checks host-specific support without allocating a second copy of the intent.
+pub(crate) fn validate_against(config: &DnsConfig, caps: &Capabilities) -> Result<()> {
+    let unsupported = |reason| Err(Error::unsupported(caps.backend, reason));
     match config.scope() {
-        DnsScope::Global => {
-            if !caps.global_dns {
-                return Err(Error::unsupported(
-                    caps.backend,
-                    "this backend cannot configure global DNS",
-                ));
-            }
+        DnsScope::Global if !caps.global_dns => return unsupported("global DNS"),
+        DnsScope::Interface(_) if !caps.per_interface_dns => {
+            return unsupported("per-interface DNS");
         }
-        DnsScope::Interface(_) => {
-            if !caps.per_interface_dns {
-                return Err(Error::unsupported(
-                    caps.backend,
-                    "this backend cannot configure per-interface DNS",
-                ));
-            }
-            if !config.routing_domains().is_empty() && !caps.split_dns {
-                return Err(Error::unsupported(
-                    caps.backend,
-                    "this backend cannot configure split DNS routing domains",
-                ));
-            }
-        }
+        _ => {}
+    }
+    if !config.routing_domains().is_empty() && !caps.split_dns.available() {
+        return unsupported("split DNS requires a supported, active resolver path");
+    }
+    if !caps.routing_only.available()
+        && config
+            .routing_domains()
+            .iter()
+            .any(|domain| !domain.is_root() && !config.search_domains().contains(domain))
+    {
+        return unsupported(
+            "the native resolver cannot separate routing-only suffixes from search domains",
+        );
     }
     if !config.search_domains().is_empty() && !caps.search_domains {
-        return Err(Error::unsupported(
-            caps.backend,
-            "this backend cannot configure search domains",
-        ));
+        return unsupported("search domains");
     }
     if config.default_route().is_some() && !caps.default_route {
-        return Err(Error::unsupported(
-            caps.backend,
-            "this backend cannot represent explicit default-route semantics",
-        ));
+        return unsupported("explicit default-route semantics");
     }
-    Ok(NormalizedConfig {
-        nameservers: config.nameservers().to_vec(),
-        search_domains: config.search_domains().to_vec(),
-        routing_domains: config.routing_domains().to_vec(),
-        default_route: config.default_route(),
-    })
+    if config.preference() == Preference::Exclusive && !caps.exclusive.available() {
+        return unsupported("exclusive DNS");
+    }
+    if config.priority().is_some() && !caps.priority {
+        return unsupported("explicit resolver priority");
+    }
+    Ok(())
 }

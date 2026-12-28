@@ -1,84 +1,83 @@
 [package]
 name = "osdns"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Safe, transactional control of operating-system DNS configuration"
+description = "Native DNS configuration leases, observation and crash recovery"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/orielhaim/osdns"
-homepage = "https://github.com/orielhaim/osdns"
 documentation = "https://docs.rs/osdns"
 readme = "README.md"
 keywords = ["dns", "network", "system", "configuration"]
 categories = ["network-programming", "os"]
-exclude = ["tools/", ".github/"]
+exclude = ["tools/", ".github/", "task.md"]
 
 [features]
-default = []
-# Emit `tracing` events for transactions, recovery, and reconciliation.
+default = ["systemd-resolved", "network-manager", "debian-resolvconf", "openresolv", "resolv-conf", "macos", "windows"]
+systemd-resolved = [
+    "dep:rustix", "rustix/net", "rustix/event", "dep:libc",
+    "dep:zbus", "dep:zruntime", "dep:ordered-stream", "dep:futures-lite",
+    "dep:netlink-packet-core", "dep:netlink-packet-route", "dep:netlink-sys",
+]
+network-manager = [
+    "dep:rustix", "rustix/net", "rustix/event", "dep:libc",
+    "dep:zbus", "dep:zruntime", "dep:ordered-stream", "dep:futures-lite",
+    "dep:netlink-packet-core", "dep:netlink-packet-route", "dep:netlink-sys",
+]
+debian-resolvconf = ["dep:rustix", "rustix/process", "rustix/event", "rustix/pipe", "dep:inotify", "dep:resolv-conf"]
+openresolv = ["dep:rustix", "rustix/process", "rustix/event", "rustix/pipe", "dep:inotify", "dep:resolv-conf", "dep:nix"]
+resolv-conf = ["dep:rustix", "rustix/event", "rustix/pipe", "dep:atomic-write-file", "dep:inotify", "dep:resolv-conf", "dep:nix"]
+macos = ["dep:rustix", "dep:core-foundation", "dep:core-foundation-sys", "dep:system-configuration"]
+windows = ["dep:windows-link", "dep:windows-registry", "dep:windows-result", "dep:windows-strings"]
 tracing = ["dep:tracing"]
-# In-memory backend and fault-injection utilities for testing. Not for production builds.
 test-util = ["dep:resolv-conf"]
 
 [dependencies]
 private-fs = "0.2.2"
 idna = "1"
-parking_lot = { version = "0.13.0", features = ["arc_lock"] }
+parking_lot = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tracing = { version = "0.1", optional = true }
+tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", features = ["fs", "process", "event", "pipe"] }
-
-[target.'cfg(not(windows))'.dependencies]
-resolv-conf = "0.7"
-
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd"))'.dependencies]
-atomic-write-file = "0.3"
-tempfile = "3"
+rustix = { version = "1.1.6", features = ["fs"], optional = true }
+resolv-conf = { version = "0.7", optional = true }
+atomic-write-file = { version = "0.3", optional = true }
 
 [target.'cfg(any(target_os = "freebsd", target_os = "netbsd"))'.dependencies]
-nix = { version = "0.32.0", features = ["fs", "net"] }
-notify = { version = "9.0.0", default-features = false }
+nix = { version = "0.31.4", features = ["fs", "net", "event"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-inotify = { version = "0.11", default-features = false }
-netlink-packet-core = "0.9"
-netlink-packet-route = "0.34.0"
-netlink-sys = "0.9"
-futures-lite = { version = "2", default-features = false }
-ordered-stream = "0.2"
-zbus = { version = "6.6.0", default-features = false, features = [
-  "default-rt",
-  "proxy",
-] }
-zruntime = { version = "0.2", default-features = false, features = [
-  "event",
-  "lock",
-] }
+libc = { version = "0.2", optional = true }
+inotify = { version = "0.11", default-features = false, optional = true }
+netlink-packet-core = { version = "1.0", optional = true }
+netlink-packet-route = { version = "1.0.0-rc3", default-features = false, features = ["link", "address", "route"], optional = true }
+netlink-sys = { version = "1.0.0-rc3", default-features = false, optional = true }
+ordered-stream = { version = "0.2", optional = true }
+futures-lite = { version = "2", default-features = false, optional = true }
+# Keep the runtime driving connection I/O, deadlines and cancellation in lockstep.
+zbus = { version = "~6.9.0", default-features = false, features = ["default-rt", "proxy"], optional = true }
+zruntime = { version = "0.2.5", default-features = false, features = ["event", "lock"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-resolv-conf = { version = "0.7", optional = true }
-windows-link = "0.101"
-windows-registry = "0.101"
-windows-result = "0.101"
-windows-strings = "0.101"
+windows-link = { version = "0.101", optional = true }
+windows-registry = { version = "0.101", optional = true }
+windows-result = { version = "0.101", optional = true }
+windows-strings = { version = "0.101", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-core-foundation = "0.10.1"
-core-foundation-sys = "0.8.7"
-notify = { version = "9.0.0", default-features = false, features = [
-  "macos_fsevent",
-] }
-system-configuration = "0.8.0"
+core-foundation = { version = "0.10.1", optional = true }
+rustix = { version = "1.1.6", features = ["process", "event", "fs"], optional = true }
+core-foundation-sys = { version = "0.8.7", optional = true }
+system-configuration = { version = "0.8.0", optional = true }
 
 [dev-dependencies]
 arcstr = "1"
 criterion = "0.8.2"
-osdns = { path = ".", features = ["test-util"] }
+osdns = { path = ".", default-features = false, features = ["test-util"] }
 proptest = "1"
 proptest-state-machine = "0.9.0"
 rstest = { version = "0.29.1", default-features = false }

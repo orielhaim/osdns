@@ -6,53 +6,36 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use uuid::Uuid;
 
-use crate::capability::{Capabilities, OwnershipIdentity};
+use crate::capability::Capabilities;
 use crate::config::{DnsConfig, DnsScope, validate_against};
-use crate::error::{ConflictReason, Error, Result};
+use crate::error::{Error, Result};
 use crate::fault::{CrashSignal, FaultAction, FaultHook, TxPoint};
 use crate::interface::InterfaceInfo;
-use crate::journal::{JournalRecord, JournalStore, Phase};
-use crate::lease::{Lease, LiveRecord, LiveState};
-use crate::normalize::NormalizedConfig;
+use crate::journal::JournalStore;
+use crate::lease::Lease;
 use crate::ownership::{ResourceId, ResourceLockManager};
-use crate::platform::{
-    Backend, MutationAttempt, OwnershipProof, PlatformSnapshot, ResourceIdentity, ResourceStatus,
-    VerifiedMutation, select_default_backend,
-};
-use crate::reconciliation::Reconciler;
+use crate::platform::{Backend, select_backend};
+use crate::reconciliation::{ReconcileWorker, Reconciler};
+use crate::transaction::transaction_error;
 use crate::watch::SuppressionRegistry;
 use crate::watch::{WatchCallback, WatchHandle};
 
-/// How the manager reacts when an external actor changes DNS state that we
-/// hold a lease over.
-///
-/// - [`ConflictPolicy::Cooperative`] (default): never overwrite; surface
-///   conflicts to the lease owner.
-/// - [`ConflictPolicy::Enforce`]: for active VPN/mesh/tunnel agents; the
-///   manager keeps the native observation needed for reconciliation alive
-///   while at least one lease is active, without requiring a public
-///   [`DnsManager::watch`] subscription. See [`DnsManager::watch`].
+/// How the manager responds to topology changes and external writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConflictPolicy {
-    /// Never overwrite externally changed state automatically.
-    ///
-    /// Applies, updates, restores, and recovery report
-    /// [`Error::ExternalModification`](crate::Error) and mutate nothing when
-    /// current state is no longer ours. This is the default and the right
-    /// choice unless the application is an always-on network agent.
+    /// Leave contested resources alone and let the caller handle conflicts.
+    /// Use [`Lease::refresh`] to follow a moving target on demand.
     #[default]
     Cooperative,
-    /// Rebase on legitimate external changes and reapply the overlay.
+    /// Observe active intents and replan them on topology changes.
     ///
-    /// Enforce is self-contained: the first active lease starts the internal
-    /// native watch and reconciliation worker, and the last lease ending
-    /// stops them. The reconciliation worker waits for stable authoritative
-    /// state, adopts the new external base in the journal, and reapplies the
-    /// lease's desired overlay transactionally. Restoring a rebased lease
-    /// returns to the new external base. [`DnsManager::watch`] remains a
-    /// pure observability subscription and is never required for Enforce to
-    /// work. Backends without watch support fail lease creation with
-    /// [`Error::Unsupported`] rather than silently behaving cooperatively.
+    /// Stable external changes to shared settings can become the new base
+    /// for a guarded reapplication. Independent records are recreated only
+    /// when vacant. A foreign record blocks the operation. Releasing a
+    /// rebased lease exposes the new base. Internal observation starts with
+    /// the first lease and stops with the last. No public [`DnsManager::watch`]
+    /// subscription is required. A backend without observation support
+    /// rejects this mode.
     Enforce,
 }
 
@@ -79,8 +62,8 @@ pub enum RecoveryOutcome {
         /// The lease that left the record behind.
         lease_id: Uuid,
     },
-    /// The transaction never became effective (or was already reverted), so
-    /// only the journal record was removed. No mutation was needed.
+    /// The resource already matched the original state. Native propagation
+    /// was confirmed or retried where required, then the journal was cleared.
     JournalCleared {
         /// The recovered resource.
         resource: ResourceId,
@@ -156,8 +139,7 @@ pub(crate) struct Inner {
     pub(crate) conflict_policy: ConflictPolicy,
     pub(crate) hook: Mutex<Option<Arc<dyn FaultHook>>>,
     pub(crate) suppressions: Arc<SuppressionRegistry>,
-    pub(crate) active: Mutex<HashMap<ResourceId, Arc<Mutex<LiveRecord>>>>,
-    pub(crate) lease_tokens: Mutex<HashMap<ResourceId, Arc<Mutex<()>>>>,
+    pub(crate) active: Mutex<HashMap<ResourceId, std::sync::Weak<Mutex<crate::lease::LiveLease>>>>,
     #[allow(dead_code)]
     pub(crate) reconciler: Arc<Reconciler>,
     pub(crate) enforce: Mutex<EnforceState>,
@@ -172,7 +154,7 @@ pub(crate) struct Inner {
 pub(crate) struct EnforceState {
     refs: usize,
     handle: Option<WatchHandle>,
-    feed: Option<crate::reconciliation::ReconcileFeed>,
+    worker: Option<ReconcileWorker>,
     parked: bool,
     recovery: Option<WatchRecovery>,
 }
@@ -210,20 +192,18 @@ impl Inner {
         }
         let mut enforce = self.enforce.lock();
         if enforce.refs == 0 {
-            debug_assert!(enforce.handle.is_none() && enforce.feed.is_none());
-            let feed = crate::reconciliation::spawn_reconciler(Arc::clone(self))?;
-            let feed_clone = feed.clone();
-            let callback: WatchCallback = Arc::new(move |event| {
-                feed_clone.notify(event.resource().clone());
-            });
+            debug_assert!(enforce.handle.is_none() && enforce.worker.is_none());
+            let worker = ReconcileWorker::start(self)?;
+            let callback = worker.feed.callback();
             match self.backend.start_watch(callback) {
                 Ok(handle) => {
                     enforce.handle = Some(handle);
-                    enforce.feed = Some(feed);
+                    enforce.worker = Some(worker);
                     enforce.parked = false;
                 }
                 Err(error) => {
-                    drop(feed);
+                    drop(enforce);
+                    drop(worker);
                     return Err(error);
                 }
             }
@@ -244,10 +224,9 @@ impl Inner {
         }
         enforce.refs -= 1;
         if enforce.refs == 0 {
-            enforce.handle = None;
-            enforce.feed = None;
-            enforce.parked = false;
-            enforce.recovery = None;
+            let stopped = std::mem::take(&mut *enforce);
+            drop(enforce);
+            drop(stopped);
         }
     }
 
@@ -268,12 +247,10 @@ impl Inner {
             return;
         }
         enforce.handle = None;
-        let Some(feed) = enforce.feed.clone() else {
+        let Some(feed) = enforce.worker.as_ref().map(|worker| worker.feed.clone()) else {
             return;
         };
-        let callback_feed = feed.clone();
-        let callback: WatchCallback =
-            Arc::new(move |event| callback_feed.notify(event.resource().clone()));
+        let callback = feed.callback();
         match self.backend.start_watch(callback) {
             Ok(handle) => {
                 enforce.handle = Some(handle);
@@ -292,16 +269,7 @@ impl Inner {
             }
         }
         drop(enforce);
-        for resource in self.active.lock().keys() {
-            feed.notify(resource.clone());
-        }
-    }
-
-    /// Clones the internal Enforce feed when one is running, so public
-    /// watchers share the same reconciler instead of spawning duplicate
-    /// worker threads.
-    pub(crate) fn enforce_feed(&self) -> Option<crate::reconciliation::ReconcileFeed> {
-        self.enforce.lock().feed.clone()
+        feed.rescan(self);
     }
 
     /// Number of live leases holding Enforce observation (testing only).
@@ -315,19 +283,15 @@ impl Inner {
     /// so deterministic tests can drive reconciliation via `debug_reconcile`
     /// without racing a background worker. The lease-drop balance is kept:
     /// `release_enforce_watch` still runs once per lease.
-    pub(crate) fn enforce_parked(&self) -> bool {
-        self.enforce.lock().parked
-    }
-
     #[cfg(feature = "test-util")]
     #[allow(dead_code)]
     pub(crate) fn suspend_enforce_watch(&self) {
-        {
+        let stopped = {
             let mut enforce = self.enforce.lock();
-            enforce.handle = None;
-            enforce.feed = None;
             enforce.parked = true;
-        }
+            (enforce.handle.take(), enforce.worker.take())
+        };
+        drop(stopped);
         let _reconcile_guard = self.reconciler.lock_gate();
         self.reconciler.clear();
     }
@@ -336,12 +300,8 @@ impl Inner {
     /// Called after native observation is installed so changes that arrived
     /// in the watcher-start window cannot be missed.
     pub(crate) fn rescan_enforce(&self) {
-        let Some(feed) = self.enforce_feed() else {
-            return;
-        };
-        let resources: Vec<ResourceId> = self.active.lock().keys().cloned().collect();
-        for resource in resources {
-            feed.notify(resource);
+        if let Some(worker) = &self.enforce.lock().worker {
+            worker.feed.rescan(self);
         }
     }
 
@@ -353,74 +313,13 @@ impl Inner {
     }
 }
 
-pub(crate) struct MutatePoints {
-    apply: TxPoint,
-    readback: TxPoint,
-    verify: TxPoint,
-    suppress_events: bool,
-}
-
-pub(crate) const INITIAL_POINTS: MutatePoints = MutatePoints {
-    apply: TxPoint::AfterApply,
-    readback: TxPoint::AfterReadback,
-    verify: TxPoint::AfterVerify,
-    suppress_events: true,
-};
-
-pub(crate) const RECONCILE_POINTS: MutatePoints = MutatePoints {
-    suppress_events: false,
-    ..INITIAL_POINTS
-};
-
-const UPDATE_POINTS: MutatePoints = MutatePoints {
-    apply: TxPoint::AfterUpdateApply,
-    readback: TxPoint::AfterUpdateReadback,
-    verify: TxPoint::AfterUpdateVerify,
-    suppress_events: true,
-};
-
-#[derive(Clone)]
-pub(crate) struct PendingRollback {
-    /// Backend-issued mutation evidence, or the previously committed snapshot
-    /// interpreted under the backend's declared ownership contract.
-    pub(crate) evidence: Option<PlatformSnapshot>,
-    pub(crate) target: PlatformSnapshot,
-}
-
-pub(crate) enum MutationResidue {
-    Unchanged,
-    Restored(Option<PlatformSnapshot>),
-    Pending(PendingRollback),
-}
-
-pub(crate) struct MutationFailure {
-    pub(crate) error: Error,
-    pub(crate) residue: MutationResidue,
-}
-
-pub(crate) struct PreparedLease {
-    lease_id: Uuid,
-    records: Vec<LiveRecord>,
-    was_noop: bool,
-}
-
-enum RecoverBlock {
-    Journal(Error),
-    Conflict(String),
-}
-
-fn transaction_error(primary: Error, cleanup: Vec<Error>) -> Error {
-    if cleanup.is_empty() {
-        primary
-    } else {
-        Error::TransactionFailed {
-            primary: Box::new(primary),
-            cleanup,
-        }
-    }
-}
-
 impl Inner {
+    pub(crate) fn validate(&self, intent: &DnsConfig) -> Result<()> {
+        let caps = self.backend.current_capabilities()?;
+        validate_against(intent, &caps)?;
+        self.backend.validate_plan(intent, &caps)
+    }
+
     pub(crate) fn fire(&self, point: TxPoint) -> Result<()> {
         let hook = self.hook.lock().clone();
         if let Some(hook) = hook {
@@ -437,1039 +336,31 @@ impl Inner {
         }
         Ok(())
     }
-
-    /// Applies `plan` and verifies by read-back.
-    ///
-    /// `expected_current` is the caller's fresh ownership read. Backends with
-    /// [`MutationGuard::CompareAndMutate`] refuse to overwrite a concurrent
-    /// external change. A CAS rejection never rolls back. Rollback after a
-    /// performed or proven-partial mutation uses the backend-issued proof,
-    /// never a fresh post-failure read.
-    pub(crate) fn mutate_and_verify(
-        &self,
-        identity: &ResourceIdentity,
-        expected_current: &PlatformSnapshot,
-        plan: &NormalizedConfig,
-        points: MutatePoints,
-    ) -> std::result::Result<VerifiedMutation, Box<MutationFailure>> {
-        self.suppressions
-            .mutation(&identity.resource, |suppression| {
-                self.mutate_locked(identity, expected_current, plan, points, suppression)
-            })
-    }
-
-    fn mutate_locked(
-        &self,
-        identity: &ResourceIdentity,
-        expected_current: &PlatformSnapshot,
-        plan: &NormalizedConfig,
-        points: MutatePoints,
-        suppression: &mut Option<PlatformSnapshot>,
-    ) -> std::result::Result<VerifiedMutation, Box<MutationFailure>> {
-        let resource = &identity.resource;
-        let mut rollback = |produced| {
-            let residue = self.rollback_locked(identity, produced, expected_current, suppression);
-            if !points.suppress_events {
-                *suppression = None;
-            }
-            residue
-        };
-        match self.backend.apply_bound(identity, expected_current, plan) {
-            MutationAttempt::Rejected { error } => Err(Box::new(MutationFailure {
-                error,
-                residue: MutationResidue::Unchanged,
-            })),
-            MutationAttempt::Indeterminate { error, produced } => Err(Box::new(MutationFailure {
-                error,
-                residue: rollback(produced),
-            })),
-            MutationAttempt::Performed { produced } => {
-                let mut fail = |produced: Option<PlatformSnapshot>, error: Error| {
-                    Err(Box::new(MutationFailure {
-                        error,
-                        residue: rollback(produced),
-                    }))
-                };
-                if let Err(error) = self.fire(points.apply) {
-                    return fail(produced, error);
-                }
-                match self.backend.resource_status(identity) {
-                    Ok(ResourceStatus::Same) => {}
-                    Ok(status) => {
-                        return fail(
-                            produced,
-                            Error::ResourceIdentity {
-                                backend: self.backend.kind(),
-                                resource: resource.clone(),
-                                message: format!(
-                                    "resource incarnation became {status:?} during mutation"
-                                ),
-                            },
-                        );
-                    }
-                    Err(error) => return fail(produced, error),
-                }
-                match self.backend.readback(resource) {
-                    Ok(actual) => {
-                        if let Err(error) = self.fire(points.readback) {
-                            return fail(produced, error);
-                        }
-                        if !self.backend.matches_desired(&actual, plan) {
-                            return fail(
-                                produced,
-                                Error::VerificationFailed {
-                                    resource: resource.clone(),
-                                    detail: "the state read back from the system does not match the desired configuration"
-                                        .to_string(),
-                                },
-                            );
-                        }
-                        match self.backend.resource_status(identity) {
-                            Ok(ResourceStatus::Same) => {}
-                            Ok(status) => {
-                                return fail(
-                                    produced,
-                                    Error::ResourceIdentity {
-                                        backend: self.backend.kind(),
-                                        resource: resource.clone(),
-                                        message: format!(
-                                            "resource incarnation became {status:?} during verification"
-                                        ),
-                                    },
-                                );
-                            }
-                            Err(error) => return fail(produced, error),
-                        }
-                        if let Err(error) = self.fire(points.verify) {
-                            return fail(produced, error);
-                        }
-                        match self.backend.ownership_identity() {
-                            OwnershipIdentity::Durable => {
-                                let Some(produced) = produced else {
-                                    return fail(
-                                        None,
-                                        Error::VerificationFailed {
-                                            resource: resource.clone(),
-                                            detail: "the mutation issued no ownership proof"
-                                                .to_string(),
-                                        },
-                                    );
-                                };
-                                if !self.backend.proves_current(&produced, &actual) {
-                                    return fail(
-                                        Some(produced),
-                                        Error::ExternalModification {
-                                            resource: resource.clone(),
-                                            detail: "the state read back does not carry the identity of our mutation"
-                                                .to_string(),
-                                        },
-                                    );
-                                }
-                                *suppression = points.suppress_events.then(|| produced.clone());
-                                Ok(VerifiedMutation {
-                                    proof: Some(OwnershipProof::issued(produced)),
-                                    observed: actual,
-                                })
-                            }
-                            OwnershipIdentity::BestEffort => {
-                                *suppression = points.suppress_events.then(|| actual.clone());
-                                Ok(VerifiedMutation {
-                                    proof: produced.map(OwnershipProof::issued),
-                                    observed: actual,
-                                })
-                            }
-                        }
-                    }
-                    Err(error) => fail(produced, error),
-                }
-            }
-        }
-    }
-
-    /// Compensation can issue a new identity even when it fails or read-back
-    /// fails. Retain that identity rather than retrying with the superseded one.
-    fn rollback_proven(
-        &self,
-        identity: &ResourceIdentity,
-        proof: Option<PlatformSnapshot>,
-        target: &PlatformSnapshot,
-    ) -> MutationResidue {
-        self.suppressions
-            .mutation(&identity.resource, |suppression| {
-                self.rollback_locked(identity, proof, target, suppression)
-            })
-    }
-
-    fn rollback_locked(
-        &self,
-        identity: &ResourceIdentity,
-        proof: Option<PlatformSnapshot>,
-        target: &PlatformSnapshot,
-        suppression: &mut Option<PlatformSnapshot>,
-    ) -> MutationResidue {
-        *suppression = None;
-        let mut pending = PendingRollback {
-            evidence: proof,
-            target: target.clone(),
-        };
-        match self.compensate_locked(identity, &mut pending, None, suppression) {
-            Ok(restored) => MutationResidue::Restored(restored),
-            Err(_) => MutationResidue::Pending(pending),
-        }
-    }
-
-    fn compensate(
-        &self,
-        identity: &ResourceIdentity,
-        pending: &mut PendingRollback,
-        after_restore: Option<TxPoint>,
-    ) -> Result<Option<PlatformSnapshot>> {
-        self.suppressions
-            .mutation(&identity.resource, |suppression| {
-                self.compensate_locked(identity, pending, after_restore, suppression)
-            })
-    }
-
-    fn compensate_locked(
-        &self,
-        identity: &ResourceIdentity,
-        pending: &mut PendingRollback,
-        after_restore: Option<TxPoint>,
-        suppression: &mut Option<PlatformSnapshot>,
-    ) -> Result<Option<PlatformSnapshot>> {
-        if self.backend.resource_status(identity)? != ResourceStatus::Same {
-            return Err(Error::ResourceIdentity {
-                backend: self.backend.kind(),
-                resource: identity.resource.clone(),
-                message: "cannot prove the compensation target incarnation".to_string(),
-            });
-        }
-        let current = self.backend.readback(&identity.resource)?;
-        // A target match needs no write and grants no new ownership identity.
-        if self.backend.equivalent(&current, &pending.target) {
-            let proof = pending
-                .evidence
-                .as_ref()
-                .filter(|proof| self.backend.owns_current(proof, &current));
-            return Ok(proof.cloned().or_else(|| {
-                self.backend
-                    .owns_current(&pending.target, &current)
-                    .then(|| pending.target.clone())
-            }));
-        }
-        let proof = pending
-            .evidence
-            .as_ref()
-            .ok_or_else(|| Error::IndeterminateMutation {
-                backend: self.backend.kind(),
-                message: "compensation has no backend-issued ownership evidence".to_string(),
-            })?;
-        if !self.backend.owns_current(proof, &current) {
-            return Err(Error::ExternalModification {
-                resource: identity.resource.clone(),
-                detail: "pending compensation evidence no longer names current state".to_string(),
-            });
-        }
-        match self.backend.restore_bound(identity, proof, &pending.target) {
-            MutationAttempt::Performed { produced } => {
-                *suppression = None;
-                pending.evidence = produced;
-            }
-            MutationAttempt::Indeterminate { error, produced } => {
-                *suppression = None;
-                if let Some(produced) = produced {
-                    pending.evidence = Some(produced);
-                }
-                return Err(error);
-            }
-            MutationAttempt::Rejected { error } => return Err(error),
-        }
-        if let Some(point) = after_restore {
-            self.fire(point)?;
-        }
-        let now = self.backend.readback(&identity.resource)?;
-        if self.backend.resource_status(identity)? != ResourceStatus::Same
-            || !self.backend.equivalent(&now, &pending.target)
-        {
-            return Err(Error::VerificationFailed {
-                resource: identity.resource.clone(),
-                detail: "compensation failed read-back verification".to_string(),
-            });
-        }
-        let verified = pending
-            .evidence
-            .as_ref()
-            .filter(|proof| self.backend.owns_current(proof, &now))
-            .cloned()
-            .or_else(|| {
-                (pending.evidence.is_none()
-                    && self.backend.ownership_identity() == OwnershipIdentity::BestEffort)
-                    .then_some(now)
-            });
-        suppression.clone_from(&verified);
-        Ok(verified)
-    }
-
-    fn persist_unmutated(&self, records: &[JournalRecord]) -> Result<()> {
-        for (index, record) in records.iter().enumerate() {
-            if let Err(primary) = self.journal.write(record) {
-                // Failed publication may already be visible, but no native mutation has begun.
-                let cleanup = records[..=index]
-                    .iter()
-                    .filter_map(|record| {
-                        self.journal
-                            .remove(&record.lease_id, &record.resource)
-                            .err()
-                    })
-                    .collect();
-                return Err(transaction_error(primary, cleanup));
-            }
-        }
-        Ok(())
-    }
-
-    /// Runs one apply transaction over already-locked resources.
-    ///
-    /// Returns the journal records plus whether the transaction was a
-    /// semantic no-op (every `before` already expressed the plan). No-ops
-    /// persist `Applied` records with `applied == before` and never touch
-    /// the OS, but the returned lease is otherwise a fully owned,
-    /// enforceable lease: it holds live records, active registration, and
-    /// a lease id.
-    pub(crate) fn transact_with_locks(
-        &self,
-        resources: Vec<ResourceId>,
-        plan: &NormalizedConfig,
-        befores: Vec<PlatformSnapshot>,
-        identities: Vec<ResourceIdentity>,
-    ) -> Result<PreparedLease> {
-        let lease_id = Uuid::new_v4();
-        let was_noop = befores
-            .iter()
-            .all(|before| self.backend.matches_desired(before, plan));
-        let records: Vec<JournalRecord> = resources
-            .into_iter()
-            .zip(befores)
-            .zip(identities)
-            .map(|((resource, before), identity)| JournalRecord {
-                owner: self.owner.clone(),
-                lease_id,
-                resource,
-                backend: self.backend.kind(),
-                identity,
-                phase: if was_noop {
-                    Phase::Applied
-                } else {
-                    Phase::Prepared
-                },
-                applied: was_noop.then(|| before.clone()),
-                before,
-                desired: plan.clone(),
-            })
-            .collect();
-        self.persist_unmutated(&records)?;
-        if was_noop {
-            self.fire(TxPoint::AfterApplied)?;
-            return Ok(PreparedLease {
-                lease_id,
-                records: records
-                    .into_iter()
-                    .map(|record| LiveRecord {
-                        record,
-                        state: LiveState::Committed,
-                    })
-                    .collect(),
-                was_noop,
-            });
-        }
-        self.fire(TxPoint::AfterPrepared)?;
-        let mut mutations: Vec<VerifiedMutation> = Vec::new();
-        for index in 0..records.len() {
-            let expected = records[index].before.clone();
-            match self.mutate_and_verify(&records[index].identity, &expected, plan, INITIAL_POINTS)
-            {
-                Ok(mutation) => mutations.push(mutation),
-                Err(failure) => {
-                    let MutationFailure { error, residue } = *failure;
-                    let mut cleanup = Vec::new();
-                    for (record, mutation) in records[..index].iter().zip(&mutations) {
-                        match self.rollback_proven(
-                            &record.identity,
-                            Some(mutation.persist()),
-                            &record.before,
-                        ) {
-                            MutationResidue::Restored(_) => {
-                                if let Err(error) =
-                                    self.journal.remove(&record.lease_id, &record.resource)
-                                {
-                                    cleanup.push(error);
-                                }
-                            }
-                            MutationResidue::Pending(pending) => {
-                                let mut retained = record.clone();
-                                retained.applied = pending.evidence;
-                                if let Err(error) = self.journal.write(&retained) {
-                                    cleanup.push(error);
-                                }
-                                cleanup.push(Error::IndeterminateMutation {
-                                    backend: self.backend.kind(),
-                                    message: format!(
-                                        "apply rollback could not restore {}",
-                                        record.resource
-                                    ),
-                                });
-                            }
-                            MutationResidue::Unchanged => unreachable!(),
-                        }
-                    }
-                    let failed = &records[index];
-                    match residue {
-                        MutationResidue::Pending(pending) => {
-                            let mut retained = failed.clone();
-                            retained.applied = pending.evidence;
-                            if let Err(error) = self.journal.write(&retained) {
-                                cleanup.push(error);
-                            }
-                        }
-                        MutationResidue::Restored(_) | MutationResidue::Unchanged => {
-                            if let Ok(now) = self.backend.readback(&failed.resource)
-                                && self.backend.equivalent(&now, &failed.before)
-                                && let Err(error) =
-                                    self.journal.remove(&failed.lease_id, &failed.resource)
-                            {
-                                cleanup.push(error);
-                            }
-                        }
-                    }
-                    for record in &records[index + 1..] {
-                        if let Err(error) = self.journal.remove(&record.lease_id, &record.resource)
-                        {
-                            cleanup.push(error);
-                        }
-                    }
-                    return Err(transaction_error(error, cleanup));
-                }
-            }
-        }
-        let mut live: Vec<LiveRecord> = records
-            .into_iter()
-            .map(|record| LiveRecord {
-                record,
-                state: LiveState::Prepared,
-            })
-            .collect();
-        let mut all_written = true;
-        for (record, mutation) in live.iter_mut().zip(mutations) {
-            if let Err(_error) = self.commit_verified(record, mutation) {
-                osdns_warn!(resource = %record.record.resource, error = %_error,
-                    "verified mutation remains pending until journal finalization succeeds");
-                all_written = false;
-            }
-        }
-        if all_written {
-            self.fire(TxPoint::AfterApplied)?;
-        }
-        Ok(PreparedLease {
-            lease_id,
-            records: live,
-            was_noop: false,
-        })
-    }
-
-    /// Transactionally moves every owned resource to `plan` as one logical
-    /// transaction: old complete configuration or new complete configuration,
-    /// never a silently mixed configuration.
-    ///
-    /// Sequence: verify all resources still match their applied state, write
-    /// all `Prepared` records, mutate+verify each resource, then write all
-    /// `Applied` records. On any failure, previously updated resources are
-    /// rolled back to their immediately previous applied state and every
-    /// journal record is restored to its pre-update form.
-    pub(crate) fn transact_update(
-        &self,
-        live: &[Arc<Mutex<LiveRecord>>],
-        plan: &NormalizedConfig,
-    ) -> Result<()> {
-        self.fire(TxPoint::AfterUpdateResolve)?;
-        // Snapshot the pre-update records and verify ownership first; no
-        // mutation happens below until every resource is proven still ours.
-        let mut olds: Vec<JournalRecord> = Vec::with_capacity(live.len());
-        let mut applieds: Vec<PlatformSnapshot> = Vec::with_capacity(live.len());
-        for record in live {
-            let mut guard = record.lock();
-            self.resolve_live(&mut guard, None)?;
-            let applied = guard.applied().cloned().ok_or_else(|| {
-                Error::ExternalModification {
-                    resource: guard.record.resource.clone(),
-                    detail: "the lease record carries no verified applied state; refusing to overwrite indeterminate state"
-                        .to_string(),
-                }
-            })?;
-            olds.push(guard.record.clone());
-            applieds.push(applied);
-        }
-        for index in 0..live.len() {
-            let resource = olds[index].resource.clone();
-            let current = self.backend.readback(&resource)?;
-            self.fire(TxPoint::AfterUpdateCapture)?;
-            if !self.backend.owns_current(&applieds[index], &current) {
-                return Err(Error::ExternalModification {
-                    resource,
-                    detail: "the current state no longer matches the state applied by this lease"
-                        .to_string(),
-                });
-            }
-        }
-        if applieds
-            .iter()
-            .all(|applied| self.backend.matches_desired(applied, plan))
-        {
-            self.fire(TxPoint::AfterUpdateNoopCheck)?;
-            return Ok(());
-        }
-        // Persist the prepared intent for every resource before mutating any.
-        for record in live {
-            let mut guard = record.lock();
-            guard.record.desired = plan.clone();
-            guard.record.phase = Phase::Prepared;
-            guard.state = LiveState::Unmutated;
-            // `applied` still carries the previous applied state until the
-            // mutation is verified; recovery therefore rolls back to it.
-            if let Err(error) = self.journal.write(&guard.record) {
-                // Restore any already-prepared journals to their old form so
-                // the lease is never left half-prepared on a write failure.
-                drop(guard);
-                let mut cleanup = Vec::new();
-                for (old, live_record) in olds.iter().zip(live.iter()) {
-                    let mut guard = live_record.lock();
-                    if let Err(error) = self.persist_live(&mut guard, old.clone()) {
-                        cleanup.push(error);
-                    }
-                }
-                return Err(transaction_error(error, cleanup));
-            }
-        }
-        self.fire(TxPoint::AfterUpdatePrepared)?;
-        // On failure every touched resource (including the failed one)
-        // rolls back to its previous applied state; journals are then
-        // restored to their pre-update form.
-        let mut mutations: Vec<VerifiedMutation> = Vec::with_capacity(live.len());
-        for index in 0..live.len() {
-            let expected = applieds[index].clone();
-            live[index].lock().state = LiveState::Prepared;
-            match self.mutate_and_verify(&olds[index].identity, &expected, plan, UPDATE_POINTS) {
-                Ok(mutation) => mutations.push(mutation),
-                Err(failure) => {
-                    let MutationFailure { error, residue } = *failure;
-                    let mut cleanup = Vec::new();
-                    let mut residues: Vec<MutationResidue> = (0..live.len())
-                        .map(|_| MutationResidue::Unchanged)
-                        .collect();
-                    for rollback_index in 0..index {
-                        let mutation = &mutations[rollback_index];
-                        residues[rollback_index] = self.rollback_proven(
-                            &olds[rollback_index].identity,
-                            Some(mutation.persist()),
-                            &applieds[rollback_index],
-                        );
-                    }
-                    residues[index] = residue;
-                    self.fire(TxPoint::AfterUpdateVerify).ok();
-                    for ((old, live_record), residue) in olds.iter().zip(live).zip(residues) {
-                        let mut guard = live_record.lock();
-                        match residue {
-                            MutationResidue::Pending(pending) => {
-                                if let Err(error) =
-                                    self.retain_compensation(&mut guard, pending, old.clone())
-                                {
-                                    cleanup.push(error);
-                                }
-                                cleanup.push(Error::IndeterminateMutation {
-                                    backend: self.backend.kind(),
-                                    message: format!(
-                                        "update rollback could not restore {}",
-                                        old.resource
-                                    ),
-                                });
-                            }
-                            MutationResidue::Restored(identity) => {
-                                let mut candidate = old.clone();
-                                // Without new evidence, the old identity cannot authorize
-                                // another mutation after a restore changed its generation.
-                                candidate.applied = identity;
-                                if candidate.applied.is_none() {
-                                    candidate.phase = Phase::Prepared;
-                                }
-                                if let Err(error) = self.persist_live(&mut guard, candidate) {
-                                    cleanup.push(error);
-                                }
-                            }
-                            MutationResidue::Unchanged => {
-                                if let Err(error) = self.persist_live(&mut guard, old.clone()) {
-                                    cleanup.push(error);
-                                }
-                            }
-                        }
-                    }
-                    return Err(transaction_error(error, cleanup));
-                }
-            }
-        }
-        let mut write_error = None;
-        for (index, record) in live.iter().enumerate() {
-            let mut guard = record.lock();
-            let mutation = &mutations[index];
-            if let Err(error) = self.commit_verified(&mut guard, mutation.clone())
-                && write_error.is_none()
-            {
-                write_error = Some(error);
-            }
-        }
-        if let Some(error) = write_error {
-            return Err(error);
-        }
-        self.fire(TxPoint::AfterUpdateApplied)?;
-        Ok(())
-    }
-
-    /// Publishes a verified state or intent after compensation has resolved the
-    /// native outcome. A Prepared payload here carries no outstanding mutation.
-    pub(crate) fn persist_live(
-        &self,
-        live: &mut LiveRecord,
-        candidate: JournalRecord,
-    ) -> Result<()> {
-        let next = if candidate.phase == Phase::Applied {
-            LiveState::Committed
-        } else {
-            LiveState::Unmutated
-        };
-        match self.journal.write(&candidate) {
-            Ok(()) => {
-                live.record = candidate;
-                live.state = next;
-                Ok(())
-            }
-            Err(error) => {
-                live.record = candidate;
-                live.state = LiveState::Repair(Box::new(next));
-                Err(error)
-            }
-        }
-    }
-
-    /// Every new native attempt first replaces the previous Applied record
-    /// with durable Prepared intent. Failed publication restores the old intent
-    /// or blocks mutation behind an explicit journal repair.
-    pub(crate) fn prepare_live(
-        &self,
-        live: &mut LiveRecord,
-        candidate: JournalRecord,
-    ) -> Result<()> {
-        let old = live.record.clone();
-        let state = live.state.clone();
-        if let Err(error) = self.journal.write(&candidate) {
-            if self.journal.write(&old).is_err() {
-                live.state = LiveState::Repair(Box::new(state));
-            }
-            return Err(error);
-        }
-        live.record = candidate;
-        live.state = LiveState::Unmutated;
-        Ok(())
-    }
-
-    pub(crate) fn commit_verified(
-        &self,
-        live: &mut LiveRecord,
-        mutation: VerifiedMutation,
-    ) -> Result<()> {
-        live.state = LiveState::Verified(mutation);
-        self.resolve_live(live, None)
-    }
-
-    fn retain_compensation(
-        &self,
-        live: &mut LiveRecord,
-        pending: PendingRollback,
-        resume: JournalRecord,
-    ) -> Result<()> {
-        live.record.phase = Phase::Prepared;
-        live.record.applied = pending.evidence.clone();
-        live.record.desired = resume.desired.clone();
-        live.state = LiveState::Compensating {
-            pending,
-            resume: Box::new(resume),
-        };
-        if let Err(error) = self.journal.write(&live.record) {
-            live.state = LiveState::Repair(Box::new(live.state.clone()));
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn resolve_live(
-        &self,
-        live: &mut LiveRecord,
-        current: Option<&PlatformSnapshot>,
-    ) -> Result<()> {
-        if let LiveState::Repair(next) = &live.state {
-            self.journal.write(&live.record)?;
-            live.state = *next.clone();
-        }
-        match live.state.clone() {
-            LiveState::Committed | LiveState::Unmutated => Ok(()),
-            LiveState::Prepared => Err(Error::ExternalModification {
-                resource: live.record.resource.clone(),
-                detail: "prepared intent has no verified applied mutation".to_string(),
-            }),
-            LiveState::Verified(mutation) => {
-                let owned;
-                let current = match current {
-                    Some(current) => current,
-                    None => {
-                        owned = self.backend.readback(&live.record.resource)?;
-                        &owned
-                    }
-                };
-                if self.backend.resource_status(&live.record.identity)? != ResourceStatus::Same
-                    || !self.backend.owns_current(&mutation.persist(), current)
-                {
-                    return Err(Error::ExternalModification {
-                        resource: live.record.resource.clone(),
-                        detail: "verified mutation no longer names current native state"
-                            .to_string(),
-                    });
-                }
-                let mut candidate = live.record.clone();
-                candidate.phase = Phase::Applied;
-                candidate.applied = Some(mutation.persist());
-                self.journal.write(&candidate)?;
-                live.record = candidate;
-                live.state = LiveState::Committed;
-                Ok(())
-            }
-            LiveState::Compensating {
-                mut pending,
-                mut resume,
-            } => {
-                match self.compensate(&live.record.identity, &mut pending, None) {
-                    Ok(identity) => {
-                        if resume.phase == Phase::Applied {
-                            resume.applied = identity;
-                            if resume.applied.is_none() {
-                                resume.phase = Phase::Prepared;
-                            }
-                        }
-                        self.persist_live(live, *resume)
-                    }
-                    Err(error) => {
-                        // A restoration attempt may have issued a newer identity.
-                        // Publish it conservatively as Prepared recovery evidence.
-                        let _ = self.retain_compensation(live, pending, *resume);
-                        Err(error)
-                    }
-                }
-            }
-            LiveState::Repair(_) => unreachable!("journal repair is resolved first"),
-        }
-    }
-
-    /// Restores one live-lease resource to its `before` snapshot, failing
-    /// with [`Error::ExternalModification`] when the current state is no
-    /// longer the verified applied state.
-    pub(crate) fn restore_live_state(&self, live: &mut LiveRecord) -> Result<()> {
-        let record = &live.record;
-        let resource = &record.resource;
-        match self.backend.resource_status(&record.identity)? {
-            ResourceStatus::Gone | ResourceStatus::Replaced => {
-                self.journal.remove(&record.lease_id, resource)?;
-                return Ok(());
-            }
-            ResourceStatus::Ambiguous => {
-                return Err(Error::ResourceIdentity {
-                    backend: self.backend.kind(),
-                    resource: resource.clone(),
-                    message: "the backend cannot prove that the current target is the leased native resource incarnation".to_string(),
-                });
-            }
-            ResourceStatus::Same => {}
-        }
-        let mut current = match self.backend.readback(resource) {
-            Ok(current) => current,
-            Err(Error::ResourceGone { .. }) => {
-                self.journal.remove(&record.lease_id, resource)?;
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-        self.fire(TxPoint::AfterRestoreReadback)?;
-        if self.backend.equivalent(&current, &record.before) {
-            self.journal.remove(&record.lease_id, resource)?;
-            self.fire(TxPoint::AfterRestoreJournal)?;
-            return Ok(());
-        }
-        if !matches!(live.state, LiveState::Committed) {
-            self.resolve_live(live, Some(&current))?;
-            current = self.backend.readback(&live.record.resource)?;
-            if self.backend.equivalent(&current, &live.record.before) {
-                self.journal
-                    .remove(&live.record.lease_id, &live.record.resource)?;
-                self.fire(TxPoint::AfterRestoreJournal)?;
-                return Ok(());
-            }
-        }
-        let record = &live.record;
-        let resource = &record.resource;
-        let applied = live.applied().ok_or_else(|| Error::ExternalModification {
-            resource: resource.clone(),
-            detail: "the lease record carries no verified applied state; refusing to overwrite indeterminate state"
-                .to_string(),
-        })?;
-        if !self.backend.owns_current(applied, &current) {
-            return Err(Error::ExternalModification {
-                resource: resource.clone(),
-                detail: "the current state is neither the state applied by this lease nor the original state"
-                    .to_string(),
-            });
-        }
-        let mut pending = PendingRollback {
-            evidence: Some(applied.clone()),
-            target: record.before.clone(),
-        };
-        let mut resume = record.clone();
-        resume.phase = Phase::Prepared;
-        resume.applied = None;
-        // Record the operation before calling the backend. Errors and failed
-        // verification must keep the latest restoration identity for retry.
-        live.state = LiveState::Compensating {
-            pending: pending.clone(),
-            resume: Box::new(resume.clone()),
-        };
-        let outcome = self.compensate(
-            &live.record.identity,
-            &mut pending,
-            Some(TxPoint::AfterRestoreRestore),
-        );
-        if let Err(error) = outcome {
-            let _ = self.retain_compensation(live, pending, resume);
-            return Err(error);
-        }
-        live.state = LiveState::Compensating {
-            pending,
-            resume: Box::new(resume),
-        };
-        let record = &live.record;
-        let resource = &record.resource;
-        self.journal.remove(&record.lease_id, resource)?;
-        self.fire(TxPoint::AfterRestoreJournal)?;
-        Ok(())
-    }
-
-    /// Recovery uses only published evidence. Prepared may carry backend-issued
-    /// residue that authorizes guarded restoration, without asserting that the
-    /// desired state was verified. Desired-state equality alone and volatile
-    /// live evidence never authorize crash recovery.
-    fn recover_record(&self, record: JournalRecord) -> Result<RecoveryOutcome> {
-        let resource = record.resource.clone();
-        match self.backend.resource_status(&record.identity)? {
-            ResourceStatus::Gone => {
-                self.journal.remove(&record.lease_id, &resource)?;
-                return Ok(RecoveryOutcome::Gone {
-                    resource,
-                    lease_id: record.lease_id,
-                });
-            }
-            ResourceStatus::Replaced => {
-                self.journal.remove(&record.lease_id, &resource)?;
-                return Ok(RecoveryOutcome::Replaced {
-                    resource,
-                    lease_id: record.lease_id,
-                });
-            }
-            ResourceStatus::Ambiguous => {
-                return Ok(RecoveryOutcome::IdentityMismatch {
-                    resource,
-                    lease_id: record.lease_id,
-                });
-            }
-            ResourceStatus::Same => {}
-        }
-        let current = match self.backend.capture(&resource) {
-            Ok(current) => current,
-            Err(Error::ResourceGone { .. }) => {
-                self.journal.remove(&record.lease_id, &resource)?;
-                return Ok(RecoveryOutcome::Gone {
-                    resource,
-                    lease_id: record.lease_id,
-                });
-            }
-            Err(error) => return Err(error),
-        };
-        self.fire(TxPoint::AfterRecoveryReadback)?;
-        if self.backend.equivalent(&current, &record.before) {
-            self.journal.remove(&record.lease_id, &resource)?;
-            self.fire(TxPoint::AfterRecoveryJournal)?;
-            return Ok(RecoveryOutcome::JournalCleared {
-                resource,
-                lease_id: record.lease_id,
-            });
-        }
-        let owned = record
-            .applied
-            .as_ref()
-            .is_some_and(|applied| self.backend.owns_current(applied, &current));
-        if owned {
-            let mut pending = PendingRollback {
-                evidence: record.applied.clone(),
-                target: record.before.clone(),
-            };
-            if let Err(error) = self.compensate(
-                &record.identity,
-                &mut pending,
-                Some(TxPoint::AfterRecoveryRestore),
-            ) {
-                let mut retained = record.clone();
-                retained.phase = Phase::Prepared;
-                retained.applied = pending.evidence;
-                self.journal.write(&retained)?;
-                if error.is_external_modification() {
-                    return Ok(RecoveryOutcome::ExternalConflict {
-                        resource,
-                        lease_id: record.lease_id,
-                    });
-                }
-                return Err(error);
-            }
-            self.journal.remove(&record.lease_id, &resource)?;
-            self.fire(TxPoint::AfterRecoveryJournal)?;
-            return Ok(RecoveryOutcome::Restored {
-                resource,
-                lease_id: record.lease_id,
-            });
-        }
-        Ok(RecoveryOutcome::ExternalConflict {
-            resource,
-            lease_id: record.lease_id,
-        })
-    }
-
-    fn recover_for_resource(&self, record: JournalRecord) -> std::result::Result<(), RecoverBlock> {
-        if record.owner != self.owner {
-            return Err(RecoverBlock::Conflict(format!(
-                "journal belongs to application owner {}",
-                record.owner
-            )));
-        }
-        match self.recover_record(record) {
-            Ok(RecoveryOutcome::ExternalConflict { .. }) => Err(RecoverBlock::Conflict(
-                "the current state matches neither the journal's applied state nor its original state".to_string()
-            )),
-            Ok(RecoveryOutcome::IdentityMismatch { .. }) => Err(RecoverBlock::Conflict(
-                "the recorded native resource incarnation cannot be recovered safely".to_string()
-            )),
-            Ok(_) => Ok(()),
-            Err(error @ Error::JournalCorrupt(_)) => Err(RecoverBlock::Journal(error)),
-            Err(error) => Err(RecoverBlock::Conflict(error.to_string())),
-        }
-    }
-
-    pub(crate) fn recover_stale(&self) -> Result<Vec<RecoveryOutcome>> {
-        let records = self.journal.records()?;
-        let mut outcomes = Vec::new();
-        for record in records {
-            let resource = record.resource.clone();
-            let lease_id = record.lease_id;
-            if record.owner != self.owner {
-                outcomes.push(RecoveryOutcome::ForeignOwner {
-                    resource,
-                    owner: record.owner,
-                });
-                continue;
-            }
-            match self.locks.try_acquire(&resource) {
-                Ok(Some(lock)) => {
-                    let outcome = self.recover_record(record).unwrap_or_else(|error| {
-                        RecoveryOutcome::Failed {
-                            resource: resource.clone(),
-                            lease_id,
-                            detail: error.to_string(),
-                        }
-                    });
-                    drop(lock);
-                    outcomes.push(outcome);
-                }
-                Ok(None) => outcomes.push(RecoveryOutcome::Busy { resource }),
-                Err(Error::Conflict { .. }) => {
-                    outcomes.push(RecoveryOutcome::Busy { resource });
-                }
-                Err(error) => outcomes.push(RecoveryOutcome::Failed {
-                    resource,
-                    lease_id,
-                    detail: error.to_string(),
-                }),
-            }
-        }
-        Ok(outcomes)
-    }
-
-    pub(crate) fn abandon_journal(&self, resource: &ResourceId) -> Result<()> {
-        let lock = self.locks.acquire(resource)?;
-        let records = self.journal.records_for(resource)?;
-        if records.iter().any(|record| record.owner != self.owner) {
-            return Err(Error::Conflict {
-                resource: resource.clone(),
-                reason: ConflictReason::ResourceOccupied {
-                    detail: "journal belongs to another application owner".to_string(),
-                },
-            });
-        }
-        let mut result = Ok(());
-        for record in records {
-            if let Err(error) = self.journal.remove(&record.lease_id, resource) {
-                result = Err(error);
-                break;
-            }
-        }
-        drop(lock);
-        result
-    }
 }
 
 /// Entry point for reading, applying, watching, reconciling, and safely
 /// restoring host OS DNS configuration.
 ///
-/// Every mutation belongs to an explicit owner and [`Lease`], is journaled
-/// before it happens, and is verified by read-back. Before later mutation or
-/// restoration, osdns checks the strongest ownership and resource-incarnation
-/// evidence exposed by the backend and fails closed when that evidence is
-/// ambiguous. Exact guarantees are reported by [`Capabilities`]:
-/// backends with [`OwnershipIdentity::BestEffort`](crate::OwnershipIdentity)
-/// cannot prove every equivalent rewrite, while
-/// [`ResourceBinding::PreflightOnly`](crate::ResourceBinding) means the native
-/// API permits a final selector-reuse race after osdns's last identity check.
+/// The manager selects one DNS backend at construction. Clones share the
+/// connection, observation worker, active leases and durable state. All public
+/// calls are synchronous. The manager and leases can be shared between threads.
 ///
-/// A manager is cheap to clone: clones share the same owner, backend, locks,
-/// journal, and active-lease registry. It is `Send + Sync` and may be shared
-/// across threads. Individual [`Lease`]s own their resources exclusively.
+/// [`Capabilities`] describes the preferred default mechanism. Check
+/// [`Lease::ownership`] for the actual resources of a mixed policy. Native
+/// lifetime guarantees avoid the need for a journal on session keys.
+/// Persistent changes record recovery evidence before the first write.
 ///
-/// Mutations generally require elevated privileges (see [`Error::RequiresPrivilege`]);
-/// `osdns` never escalates privileges on its own. Operations are synchronous
-/// control-plane calls with no async runtime dependency.
-///
-/// After a process crash, journals left behind are recovered with
-/// [`DnsManager::recover_stale`]; corrupt or unknown journal state fails
-/// closed.
+/// A backend with [`OwnershipIdentity::BestEffort`](crate::OwnershipIdentity)
+/// can miss equivalent rewrites. A [`PreflightOnly`](crate::ResourceBinding::PreflightOnly)
+/// binding leaves a race between checking an incarnation and calling an OS API.
+/// [`DnsManager::recover_stale`] preserves ambiguous claims for inspection.
 ///
 /// ```no_run
-/// use osdns::{DnsConfig, DnsManager, DnsScope, InterfaceSelector};
+/// use osdns::DnsManager;
 ///
 /// # fn main() -> osdns::Result<()> {
-/// let manager = DnsManager::builder()
-///     .owner("io.example.agent")
-///     .build()?;
-/// let caps = manager.capabilities()?;
-/// let current = manager.snapshot(&DnsScope::Interface(InterfaceSelector::Default))?;
+/// let manager = DnsManager::builder().owner("io.example.agent").build()?;
+/// let current = manager.snapshot(&manager.capabilities()?.default_scope())?;
 /// # Ok(())
 /// # }
 /// ```
@@ -1550,12 +441,11 @@ impl DnsManager {
 
     /// Reads the current DNS configuration of `scope` from the system.
     ///
-    /// Read-only and side-effect free. For multi-resource scopes this reports
-    /// the primary resource (for example the network service backing the
-    /// interface), not per-domain scoped state. For the Openresolv backend,
-    /// `Global` reports the effective generated libc resolver state, including
-    /// contributions from all Openresolv records; the owner-tagged source
-    /// record remains private transaction state.
+    /// Reads configured adapter fields on interface backends. For Debian
+    /// resolvconf and Openresolv, `Global` reports the generated libc resolver
+    /// file, which can contain a loopback address. A macOS global snapshot
+    /// reports the selected unscoped default and the effective search list.
+    /// Use [`Lease::status`] to check the managed policy and its activation.
     ///
     /// # Errors
     ///
@@ -1565,141 +455,70 @@ impl DnsManager {
     /// [`Error::Unsupported`] because [`DnsConfig`] only carries IP addresses.
     /// Transactions still preserve the full native settings for restoration.
     pub fn snapshot(&self, scope: &DnsScope) -> Result<DnsConfig> {
-        let resources = self
-            .inner
-            .backend
-            .resolve_resources(scope, &NormalizedConfig::default())?;
-        let resource = resources.first().ok_or_else(|| {
-            Error::invalid_config("the backend resolved the scope to no resources")
-        })?;
-        let snapshot = self.inner.backend.capture(resource)?;
-        self.inner.backend.public_state(&snapshot, scope)
+        self.inner.backend.snapshot(scope)
     }
 
-    /// Validates a configuration against backend capabilities without
-    /// touching the system.
-    ///
-    /// No locks are taken, no journal is written, and no OS state is read.
-    /// Returns [`Error::InvalidConfig`] for malformed input and
-    /// [`Error::Unsupported`] when the active backend cannot represent the
-    /// request. [`DnsManager::apply`] performs the same check again before
-    /// any mutation.
+    /// Checks the intent against the current host. May read service and subscriber
+    /// state, but never locks, journals, or changes the resolver.
     pub fn validate(&self, config: &DnsConfig) -> Result<()> {
-        let caps = self.inner.backend.capabilities();
-        let plan = validate_against(config, &caps)?;
-        self.inner.backend.validate_plan(config.scope(), &plan)?;
-        Ok(())
+        self.inner.validate(config)
     }
 
-    /// Applies `config` transactionally and returns a [`Lease`] owning the
-    /// resources.
-    ///
-    /// Every lease owns journal records and live reconciliation state, even
-    /// when the desired state is already in effect: a no-op apply persists
-    /// `Applied` records with `applied == before` instead of mutating, so
-    /// an [`ConflictPolicy::Enforce`] lease over pre-existing desired state
-    /// is still an enforceable ownership state with active reconciliation.
-    ///
-    /// The sequence is: resolve resources, acquire exclusive inter-process
-    /// locks in sorted order (so multi-resource leases cannot deadlock),
-    /// recover stale journals for those resources, capture current state,
-    /// persist `Prepared` records (or `Applied` directly for the no-op
-    /// fast path), mutate and verify each resource by read-back
-    /// (attempting guarded rollback on failure), persist `Applied`
-    /// records, and return the lease holding the locks.
-    ///
-    /// Native operations can partially mutate a resource. On failure, rollback
-    /// uses backend-issued evidence where available; unresolved mutations retain
-    /// journals for [`DnsManager::recover_stale`]. No atomicity across resources
-    /// is promised.
-    /// Requires elevated privileges on most platforms; see
-    /// [`Error::RequiresPrivilege`].
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # use osdns::{DnsConfig, DnsManager, DnsScope, InterfaceSelector};
-    /// # fn main() -> osdns::Result<()> {
-    /// # let manager = DnsManager::builder().owner("io.example.agent").build()?;
-    /// let config = DnsConfig::builder(DnsScope::Interface(InterfaceSelector::Default))
-    ///     .nameserver("127.0.0.1".parse().unwrap())
-    ///     .build()?;
-    /// let lease = manager.apply(&config)?;
-    /// lease.restore()?;
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// Applies one intent using native lifetime ownership or durable recovery.
+    /// Hold the lease as long as the settings are needed.
     pub fn apply(&self, config: &DnsConfig) -> Result<Lease> {
-        let caps = self.inner.backend.capabilities();
-        let plan = validate_against(config, &caps)?;
-        self.inner.backend.validate_plan(config.scope(), &plan)?;
+        self.inner.validate(config)?;
         self.inner.fire(TxPoint::AfterValidate)?;
-        let resources = self
-            .inner
-            .backend
-            .resolve_resources(config.scope(), &plan)?;
+        let id = Uuid::new_v4();
+        let plan = self.inner.backend.plan(config, id)?;
         self.inner.fire(TxPoint::AfterResolve)?;
-        let locks = self.inner.locks.acquire_all(&resources)?;
-        self.inner.fire(TxPoint::AfterLock)?;
-        let mut journals = self.inner.journal.records()?;
-        for resource in &resources {
-            if let Some(index) = journals
-                .iter()
-                .position(|record| &record.resource == resource)
-            {
-                match self.inner.recover_for_resource(journals.swap_remove(index)) {
-                    Ok(()) => {}
-                    Err(RecoverBlock::Journal(error)) => return Err(error),
-                    Err(RecoverBlock::Conflict(detail)) => {
-                        return Err(Error::Conflict {
-                            resource: resource.clone(),
-                            reason: ConflictReason::StaleJournalUnresolved { detail },
-                        });
-                    }
-                }
-            }
+        let lease = Lease::acquire(Arc::clone(&self.inner), id, config, plan)?;
+        if let Err(error) = self.inner.ensure_enforce_watch() {
+            return Err(match lease.restore() {
+                Ok(()) => error,
+                Err(failure) => transaction_error(error, vec![failure.error]),
+            });
         }
-        self.inner.fire(TxPoint::AfterRecovery)?;
-        let mut befores = Vec::with_capacity(resources.len());
-        let mut identities = Vec::with_capacity(resources.len());
-        for resource in &resources {
-            let observation = self.inner.backend.observe(resource)?;
-            identities.push(observation.identity);
-            befores.push(observation.snapshot);
-            self.inner.fire(TxPoint::AfterCapture)?;
+        lease.observing();
+        self.inner.rescan_enforce();
+        Ok(lease)
+    }
+
+    /// Installs independently owned policies with separate server lists. On a
+    /// failure, releases earlier policies in reverse order and reports cleanup
+    /// failures. Across separate OS resources this is not atomic.
+    pub fn apply_all(&self, policies: &[DnsConfig]) -> Result<Vec<Lease>> {
+        for policy in policies {
+            self.validate(policy)?;
         }
-        self.inner.fire(TxPoint::AfterNoopDecision)?;
-        match self
-            .inner
-            .transact_with_locks(resources, &plan, befores, identities)
-        {
-            Ok(PreparedLease {
-                lease_id,
-                records,
-                was_noop,
-            }) => {
-                let lease =
-                    Lease::new_owned(self.inner.clone(), lease_id, records, locks, was_noop);
-                if let Err(error) = self.inner.ensure_enforce_watch() {
-                    return Err(match lease.restore() {
-                        Ok(()) => error,
-                        Err(failure) => transaction_error(error, vec![failure.error]),
-                    });
-                }
-                self.inner.rescan_enforce();
-                Ok(lease)
+        let mut leases = Vec::with_capacity(policies.len());
+        let installed = policies.iter().try_for_each(|policy| {
+            leases.push(self.apply(policy)?);
+            Ok(())
+        });
+        // A later source can shadow a previously verified policy, even
+        // though each source still has its own valid ownership marker.
+        let result = installed.and_then(|()| leases.iter().try_for_each(Lease::check_installed));
+        match result {
+            Ok(()) => Ok(leases),
+            Err(error) => {
+                let cleanup = leases
+                    .into_iter()
+                    .rev()
+                    .filter_map(|lease| lease.restore().err().map(|failure| failure.error))
+                    .collect();
+                Err(transaction_error(error, cleanup))
             }
-            Err(error) => Err(error),
         }
     }
 
     /// Registers a callback for native DNS change notifications.
     ///
-    /// This is a pure observability subscription: events are coalesced per
-    /// resource within a small window, and events caused by this manager's
-    /// own mutations are suppressed for the user-callback path. It is never
-    /// required for [`ConflictPolicy::Enforce`] to work; Enforce keeps its
-    /// own internal observation alive while leases are active.
+    /// Events are coalesced per resource within a short window. A recent,
+    /// verified mutation can suppress a matching resource event. Topology
+    /// and aggregate invalidations can also result from this manager's writes.
+    /// [`ConflictPolicy::Enforce`] keeps its own internal observation alive
+    /// while leases are active.
     ///
     /// Suppression compares authoritative state with this manager's completed
     /// mutation snapshot on the coalescing worker. A backend that compares state
@@ -1719,7 +538,7 @@ impl DnsManager {
             self.inner.backend.kind(),
             Arc::clone(&inner.suppressions),
             move |event, proof| {
-                let current = inner.backend.readback(event.resource()).ok()?;
+                let current = inner.backend.readback(event.resource()?).ok()?;
                 Some(inner.backend.owns_current(proof, &current))
             },
             callback,
@@ -1754,10 +573,10 @@ impl DnsManager {
     /// reported as [`RecoveryOutcome::Busy`] and left untouched. Records whose
     /// current state still matches published ownership evidence are
     /// restored to the original state. Prepared evidence may identify an
-    /// incomplete mutation without proving successful application. Records already
-    /// at the original state are simply cleared; anything else — including unverified `Prepared`
-    /// records whose state merely matches the desired configuration — is
-    /// reported as [`RecoveryOutcome::ExternalConflict`] and kept. Native
+    /// incomplete mutation without proving successful application. A record at
+    /// its original state can be cleared after any required propagation. Other
+    /// unverified states, including matches on desired data alone, are retained
+    /// as [`RecoveryOutcome::ExternalConflict`]. Native
     /// resource lifetime is checked before any DNS read. Per-record failures
     /// are returned as [`RecoveryOutcome::Failed`] so unrelated records still
     /// make progress. Enumeration, parse, schema, and integrity failures are
@@ -1882,10 +701,9 @@ impl std::fmt::Debug for DnsManager {
 
 /// Builder for [`DnsManager`].
 ///
-/// The `owner` identifier is required and names every lease, journal record,
-/// and ownership marker this manager creates. Optional settings have stable
-/// defaults: a platform-appropriate state directory, a 30-second lock
-/// timeout, and [`ConflictPolicy::Cooperative`].
+/// Choose a stable application `owner` for journal recovery and native markers.
+/// The defaults use platform storage, a 30-second lock timeout, automatic
+/// backend selection and [`ConflictPolicy::Cooperative`].
 ///
 /// ```no_run
 /// # use osdns::DnsManager;
@@ -1898,6 +716,7 @@ impl std::fmt::Debug for DnsManager {
 /// # }
 /// ```
 pub struct DnsManagerBuilder {
+    selection: crate::BackendSelection,
     owner: Option<String>,
     state_dir: Option<PathBuf>,
     lock_timeout: Duration,
@@ -1907,6 +726,7 @@ pub struct DnsManagerBuilder {
 impl DnsManagerBuilder {
     pub(crate) fn new() -> Self {
         Self {
+            selection: crate::BackendSelection::Auto,
             owner: None,
             state_dir: None,
             lock_timeout: Duration::from_secs(30),
@@ -1914,12 +734,17 @@ impl DnsManagerBuilder {
         }
     }
 
+    /// Restricts or biases selection while respecting the active resolver's owner.
+    pub fn backend(mut self, selection: crate::BackendSelection) -> Self {
+        self.selection = selection;
+        self
+    }
+
     /// Sets the owner identifier (e.g. `io.example.agent`). Required.
     ///
-    /// Owners are reverse-DNS style identifiers: 1–255 characters of ASCII
-    /// letters, digits, dots, dashes, and underscores. The owner tags every
-    /// journal record and platform ownership marker, so two applications never
-    /// mistake each other's state for their own. Invalid identifiers fail at
+    /// Use 1–255 ASCII letters, digits, dots, dashes or underscores. A stable
+    /// reverse-DNS identifier helps separate application journals and native
+    /// record namespaces. It grants no OS privileges. Invalid identifiers fail at
     /// [`DnsManagerBuilder::build`] with [`Error::InvalidConfig`].
     pub fn owner(mut self, owner: impl Into<String>) -> Self {
         self.owner = Some(owner.into());
@@ -1928,17 +753,14 @@ impl DnsManagerBuilder {
 
     /// Overrides the directory used for the durable journal.
     ///
-    /// Defaults to a platform-appropriate system location (`/var/lib/osdns`
-    /// on Linux and the BSDs, `PROGRAMDATA\osdns` on Windows, `/Library/Application
-    /// Support/osdns` on macOS). The directory is created on
-    /// [`DnsManagerBuilder::build`] and secured against unprivileged
-    /// modification; failure surfaces as [`Error::RequiresPrivilege`] or
-    /// [`Error::Io`].
-    ///
-    /// Journal storage never defines the ownership universe: inter-process
-    /// resource locks live in a global system location independent of this
-    /// setting, so two managers with different state directories still
-    /// exclude each other on the same OS resource.
+    /// The default is /var/lib/osdns on Linux and BSD, the osdns folder
+    /// under the Windows ProgramData known folder, or /Library/Application
+    /// Support/osdns on macOS. Storage is opened on first durable use.
+    /// Existing insecure directories are refused. Keep the same private
+    /// location across restarts to find a previous process's claims.
+    /// System-wide locks always use the platform location. Different journal
+    /// directories still share live locks but cannot see each other's crash
+    /// records. Use the same directory across cooperating processes.
     pub fn state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.state_dir = Some(dir.into());
         self
@@ -1979,7 +801,7 @@ impl DnsManagerBuilder {
                 "lock_timeout must be greater than zero",
             ));
         }
-        let backend = select_default_backend(&owner)?;
+        let backend = select_backend(&owner, self.selection)?;
         if self.conflict_policy == ConflictPolicy::Enforce && !backend.capabilities().watch {
             return Err(Error::unsupported(
                 backend.kind(),
@@ -2007,7 +829,6 @@ impl DnsManagerBuilder {
             hook: Mutex::new(None),
             suppressions: Arc::default(),
             active: Mutex::new(HashMap::new()),
-            lease_tokens: Mutex::new(HashMap::new()),
             reconciler: Arc::new(Reconciler::default()),
             enforce: Mutex::new(EnforceState::default()),
         })))
@@ -2036,7 +857,14 @@ pub(crate) fn validate_owner(owner: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(feature = "windows")))]
+fn default_state_dir() -> Result<PathBuf> {
+    Err(Error::BackendNotCompiled(
+        crate::BackendKind::WindowsIpHelper,
+    ))
+}
+
+#[cfg(all(target_os = "windows", feature = "windows"))]
 fn default_state_dir() -> Result<PathBuf> {
     crate::platform::windows::programdata::program_data_dir().map(|dir| dir.join("osdns"))
 }
@@ -2057,7 +885,7 @@ pub(crate) fn global_lock_root() -> Result<PathBuf> {
     default_state_dir()
 }
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(all(test, target_os = "windows", feature = "windows"))]
 mod windows_lock_dir_tests {
     use super::global_lock_root;
 
@@ -2126,6 +954,95 @@ mod watch_tests {
             }
             FaultAction::Continue
         }
+    }
+
+    #[test]
+    fn a_device_notification_can_rebind_before_the_topology_signal_arrives() {
+        use crate::testing::{DebugReconcile, FakeDns, FakeState, manager_for_testing};
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDns::new();
+        let manager = manager_for_testing(
+            "rebind",
+            &dir.path().join("private"),
+            &fake,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let intent = DnsConfig::builder(DnsScope::Interface(crate::InterfaceSelector::Name(
+            "eth0".into(),
+        )))
+        .nameserver("192.0.2.53".parse().unwrap())
+        .build()
+        .unwrap();
+        let lease = manager.apply(&intent).unwrap();
+        let id = lease.resources().remove(0);
+        fake.recreate_interface(1, "eth0", FakeState::Empty);
+        manager.inner.reconciler.schedule(id.clone(), false);
+        assert_eq!(
+            manager.debug_reconcile(id.as_str()).unwrap(),
+            DebugReconcile::Rebased
+        );
+        assert_eq!(
+            fake.current_state(id.as_str()).unwrap(),
+            Some((&intent).into())
+        );
+        lease.restore().unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
+    fn recovery_never_uses_pre_lock_evidence(#[case] withdraw: bool) {
+        use crate::testing::{FakeDns, manager_for_testing};
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDns::new();
+        let manager = manager_for_testing(
+            "recovery-race",
+            &dir.path().join("private"),
+            &fake,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = DnsConfig::builder(DnsScope::Interface(crate::InterfaceSelector::Index(1)))
+            .nameserver("192.0.2.1".parse().unwrap())
+            .build()
+            .unwrap();
+        let lease = manager.apply(&config).unwrap();
+        let resource = lease.resources().remove(0);
+        let (arrived, paused) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        *manager.inner.hook.lock() = Some(Arc::new(Pause {
+            point: TxPoint::AfterRecoveryScan,
+            arrived,
+            resume: Mutex::new(gate),
+            fail: false,
+        }));
+        std::thread::scope(|scope| {
+            let recovery = scope.spawn(|| manager.recover_stale().unwrap());
+            paused.recv_timeout(Duration::from_secs(2)).unwrap();
+            if withdraw {
+                lease.abandon().unwrap();
+            } else {
+                let mut updated = manager.inner.journal.records().unwrap().remove(0);
+                updated.owner = "other-writer".into();
+                manager.inner.journal.write(&updated).unwrap();
+                lease.debug_release_locks_keep_journal();
+            }
+            resume.send(()).unwrap();
+            let outcomes = recovery.join().unwrap();
+            if withdraw {
+                assert!(outcomes.is_empty(), "{outcomes:?}");
+            } else {
+                assert!(
+                    matches!(outcomes.as_slice(), [RecoveryOutcome::ForeignOwner { .. }]),
+                    "{outcomes:?}"
+                );
+            }
+            assert_eq!(
+                fake.current_state(resource.as_str()).unwrap(),
+                Some((&config).into())
+            );
+        });
     }
 
     #[rstest::rstest]
@@ -2201,6 +1118,7 @@ mod watch_tests {
                         .recv_timeout(Duration::from_secs(2))
                         .unwrap()
                         .resource()
+                        .unwrap()
                         .as_str(),
                     "fake:interface:1"
                 );
@@ -2213,7 +1131,7 @@ mod watch_tests {
                     );
                     // Apply and rollback may arrive in separate batches. Only one can use the proof.
                     if let Ok(event) = events.recv_timeout(Duration::from_millis(150)) {
-                        assert_eq!(event.resource().as_str(), "fake:interface:1");
+                        assert_eq!(event.resource().unwrap().as_str(), "fake:interface:1");
                     }
                 }
                 assert!(events.recv_timeout(Duration::from_millis(100)).is_err());

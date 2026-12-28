@@ -134,32 +134,41 @@ pub(crate) fn store() -> Result<SCDynamicStore> {
     })
 }
 
-pub(crate) fn primary_service_id(store: &SCDynamicStore) -> Result<String> {
-    let plist = store.get(CFString::new("State:/Network/Global/IPv4"));
-    let Some(dict) = plist.and_then(|p| p.downcast_into::<UntypedDictionary>()) else {
-        return Err(Error::invalid_config(
-            "no primary network service is currently available",
-        ));
-    };
-    let key = CFString::new("PrimaryService");
-    let Some(found) = dict.find(key.as_CFTypeRef()) else {
-        return Err(Error::invalid_config(
-            "global IPv4 state carries no primary service",
-        ));
-    };
-    // SAFETY: the dictionary retains the CF object during the type check.
-    if unsafe { core_foundation_sys::base::CFGetTypeID(*found) }
-        != unsafe { core_foundation_sys::string::CFStringGetTypeID() }
-    {
-        return Err(Error::platform(
-            crate::BackendKind::MacosSystemConfiguration,
-            "PrimaryService is not a string",
-        ));
+// SCError is not exposed by system-configuration-sys. Read it on the
+// calling thread immediately after a failed Store operation.
+#[link(name = "SystemConfiguration", kind = "framework")]
+unsafe extern "C" {
+    fn SCError() -> i32;
+}
+
+fn last_error() -> i32 {
+    // SAFETY: SCError takes no arguments and returns thread-local status.
+    unsafe { SCError() }
+}
+
+pub(super) fn missing() -> Result<()> {
+    match last_error() {
+        1004 => Ok(()), // kSCStatusNoKey
+        code => Err(Error::BackendUnavailable(format!(
+            "Dynamic Store read failed (SCError {code})"
+        ))),
     }
-    // SAFETY: the found reference is owned by the dictionary, which outlives
-    // this conversion.
-    let text = unsafe { CFString::wrap_under_get_rule(*found as CFStringRef) };
-    Ok(text.to_string())
+}
+
+pub(super) fn write_error(id: uuid::Uuid, operation: &str) -> Error {
+    let code = last_error();
+    match code {
+        1003 => Error::RequiresPrivilege(operation.to_owned()),
+        1005 => Error::ExternalModification {
+            resource: super::MacosBackend::service_resource(&id.to_string())
+                .expect("UUID resource"),
+            detail: "the synthetic key is occupied or detached from the owning session".into(),
+        },
+        _ => Error::IndeterminateMutation {
+            backend: super::KIND,
+            message: format!("{operation} failed (SCError {code})"),
+        },
+    }
 }
 
 pub(crate) fn service_ids(store: &SCDynamicStore) -> Result<Vec<String>> {
@@ -179,30 +188,38 @@ pub(crate) fn service_ids(store: &SCDynamicStore) -> Result<Vec<String>> {
 }
 
 pub(crate) fn service_interface_name(store: &SCDynamicStore, id: &str) -> Option<String> {
-    let plist = store.get(CFString::new(&format!("State:/Network/Service/{id}/IPv4")))?;
-    let value = plist.downcast_into::<UntypedDictionary>()?;
-    let key = CFString::new("InterfaceName");
-    let found = value.find(key.as_CFTypeRef())?;
-    // SAFETY: the dictionary retains the found value during checked downcasting.
-    unsafe { CFType::wrap_under_get_rule(*found) }
-        .downcast_into::<CFString>()
-        .map(|name| name.to_string())
+    ["IPv4", "IPv6"].into_iter().find_map(|family| {
+        let plist = store.get(CFString::new(&format!(
+            "State:/Network/Service/{id}/{family}"
+        )))?;
+        let value = plist.downcast_into::<UntypedDictionary>()?;
+        let found = value.find(CFString::new("InterfaceName").as_CFTypeRef())?;
+        // SAFETY: value retains the object during checked downcasting.
+        unsafe { CFType::wrap_under_get_rule(*found) }
+            .downcast_into::<CFString>()
+            .map(|name| name.to_string())
+    })
 }
 
 pub(crate) fn service_for_interface_name(store: &SCDynamicStore, name: &str) -> Result<String> {
-    for id in service_ids(store)? {
-        if service_interface_name(store, &id).as_deref() == Some(name) {
-            return Ok(id);
-        }
+    let mut services = service_ids(store)?
+        .into_iter()
+        .filter(|id| service_interface_name(store, id).as_deref() == Some(name));
+    let first = services
+        .next()
+        .ok_or_else(|| Error::invalid_config(format!("no active network service for {name:?}")))?;
+    if services.next().is_some() {
+        return Err(Error::invalid_config(format!(
+            "ambiguous network service for {name:?}"
+        )));
     }
-    Err(Error::invalid_config(format_args!(
-        "no network service found for interface {name:?}"
-    )))
+    Ok(first)
 }
 
 /// The full `State:/Network/Service/<id>/DNS` dictionary, when present.
 pub(crate) fn read_service_dns(store: &SCDynamicStore, id: &str) -> Result<Option<Vec<u8>>> {
     let Some(plist) = store.get(CFString::new(&format!("{SERVICE_DNS_PREFIX}{id}/DNS"))) else {
+        missing()?;
         return Ok(None);
     };
     let Some(dictionary) = plist.downcast_into::<UntypedDictionary>() else {
@@ -214,18 +231,19 @@ pub(crate) fn read_service_dns(store: &SCDynamicStore, id: &str) -> Result<Optio
     encode(&dictionary).map(Some)
 }
 
-fn dns_key(id: &str) -> CFString {
+pub(super) fn dns_key(id: &str) -> CFString {
     CFString::new(&format!("{SERVICE_DNS_PREFIX}{id}/DNS"))
 }
 
 pub(crate) fn write_service_dns(
     store: &SCDynamicStore,
     id: &str,
+    current: Option<&[u8]>,
     servers: &[String],
     search: &[String],
 ) -> Result<()> {
-    let mut entries = match read_service_dns(store, id)? {
-        Some(bytes) => pairs(&decode(&bytes)?)?,
+    let mut entries = match current {
+        Some(bytes) => pairs(&decode(bytes)?)?,
         None => Vec::new(),
     };
     entries.retain(|(key, _)| *key != "ServerAddresses" && *key != "SearchDomains");
@@ -243,10 +261,10 @@ pub(crate) fn write_service_dns(
 pub(crate) fn restore_service_dns(
     store: &SCDynamicStore,
     id: &str,
+    current: Option<&[u8]>,
     before: Option<&[u8]>,
 ) -> Result<()> {
-    let current = read_service_dns(store, id)?;
-    match restored_dictionary(current.as_deref(), before)? {
+    match restored_dictionary(current, before)? {
         Some(dictionary) => set_dictionary(store, id, &dictionary),
         None => remove_service_dns(store, id),
     }
@@ -280,16 +298,18 @@ fn restored_dictionary(
 
 fn set_dictionary(store: &SCDynamicStore, id: &str, dictionary: &UntypedDictionary) -> Result<()> {
     if !store.set(dns_key(id), dictionary.clone()) {
-        return Err(Error::RequiresPrivilege(
-            "writing service DNS requires administrator privileges".to_string(),
+        return Err(write_error(
+            uuid::Uuid::parse_str(id).map_err(Error::invalid_config)?,
+            "writing service DNS",
         ));
     }
     Ok(())
 }
 pub(crate) fn remove_service_dns(store: &SCDynamicStore, id: &str) -> Result<()> {
     if !store.remove(dns_key(id)) {
-        return Err(Error::RequiresPrivilege(
-            "removing the service DNS settings requires administrator privileges".to_string(),
+        return Err(write_error(
+            uuid::Uuid::parse_str(id).map_err(Error::invalid_config)?,
+            "removing service DNS",
         ));
     }
     Ok(())

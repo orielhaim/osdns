@@ -1,99 +1,61 @@
+#[cfg(any(feature = "systemd-resolved", feature = "network-manager"))]
 mod bus;
 pub(crate) mod detect;
+#[cfg(feature = "resolv-conf")]
 pub(crate) mod direct;
+#[cfg(any(feature = "systemd-resolved", feature = "network-manager"))]
+pub(crate) mod link;
+#[cfg(feature = "network-manager")]
 pub(crate) mod network_manager;
-pub(crate) mod resolvconf;
+#[cfg(any(feature = "systemd-resolved", feature = "network-manager"))]
+pub(crate) mod resolve1;
+#[cfg(feature = "systemd-resolved")]
 pub(crate) mod resolved;
-mod route;
+#[cfg(any(feature = "systemd-resolved", feature = "network-manager"))]
+pub(crate) mod route;
+#[cfg(any(
+    feature = "resolv-conf",
+    feature = "openresolv",
+    feature = "debian-resolvconf"
+))]
 pub(crate) mod watch;
 
-use std::path::PathBuf;
+pub(crate) use crate::platform::unix::detect::RESOLV_CONF_PATH;
 
-use crate::config::DnsScope;
-use crate::error::{Error, Result};
-use crate::interface::InterfaceInfo;
+#[cfg(any(feature = "systemd-resolved", feature = "network-manager"))]
+pub(crate) use route::{link_resource, list_interfaces};
 
-pub(crate) const SYS_CLASS_NET: &str = "/sys/class/net";
-pub(crate) const RESOLV_CONF_PATH: &str = "/etc/resolv.conf";
-
-pub(crate) fn interface_names() -> Result<Vec<String>> {
-    let mut names = Vec::new();
-    let entries = std::fs::read_dir(SYS_CLASS_NET)?;
-    for entry in entries {
-        let entry = entry?;
-        names.push(entry.file_name().to_string_lossy().to_string());
-    }
-    names.sort();
-    Ok(names)
-}
-
-pub(crate) fn ifindex_for_name(name: &str) -> Result<u32> {
-    let path = PathBuf::from(SYS_CLASS_NET).join(name).join("ifindex");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|_| Error::invalid_config(format_args!("interface {name:?} does not exist")))?;
-    text.trim().parse::<u32>().map_err(|_| {
-        Error::platform(
-            crate::capability::BackendKind::SystemdResolved,
-            format_args!("unparseable ifindex for {name:?}"),
-        )
-    })
-}
-
-pub(crate) fn name_for_ifindex(ifindex: u32) -> Result<String> {
-    for name in interface_names()? {
-        if matches!(ifindex_for_name(&name), Ok(found) if found == ifindex) {
-            return Ok(name);
-        }
-    }
-    Err(Error::invalid_config(format_args!(
-        "interface with index {ifindex} does not exist"
-    )))
-}
-
-pub(crate) fn list_interfaces() -> Result<Vec<InterfaceInfo>> {
+#[cfg(all(
+    not(any(feature = "systemd-resolved", feature = "network-manager")),
+    any(
+        feature = "resolv-conf",
+        feature = "openresolv",
+        feature = "debian-resolvconf"
+    )
+))]
+pub(crate) fn list_interfaces() -> crate::Result<Vec<crate::InterfaceInfo>> {
+    // File-only users do not need the Netlink packet stack.
     let mut out = Vec::new();
-    for name in interface_names()? {
-        let index = match ifindex_for_name(&name) {
-            Ok(index) => index,
-            Err(_) => continue,
+    for entry in std::fs::read_dir("/sys/class/net")? {
+        let entry = entry?;
+        let path = entry.path();
+        let read = |field| std::fs::read_to_string(path.join(field));
+        let (index, state) = match (read("ifindex"), read("operstate")) {
+            (Ok(index), Ok(state)) => (index, state),
+            (Err(e), _) | (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            (Err(e), _) | (_, Err(e)) => return Err(e.into()),
         };
-        let operstate =
-            std::fs::read_to_string(PathBuf::from(SYS_CLASS_NET).join(&name).join("operstate"))
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|_| "unknown".to_string());
-        out.push(InterfaceInfo {
+        let index = index.trim().parse().map_err(|_| {
+            crate::Error::BackendUnavailable("invalid interface index in sysfs".into())
+        })?;
+        out.push(crate::InterfaceInfo {
             index,
-            name: name.into(),
+            name: entry.file_name(),
             friendly_name: None,
             guid: None,
-            is_up: operstate == "up" || operstate == "unknown",
+            is_up: matches!(state.trim(), "up" | "unknown"),
         });
     }
+    out.sort_unstable_by_key(|i| i.index);
     Ok(out)
-}
-
-pub(crate) fn default_route_ifindex() -> Result<u32> {
-    route::default_interface()
-}
-
-pub(crate) fn resolve_interface_selector(scope: &DnsScope) -> Result<(u32, String)> {
-    match scope {
-        DnsScope::Global => unreachable!("global scope handled by caller"),
-        DnsScope::Interface(selector) => match selector {
-            crate::config::InterfaceSelector::Default => {
-                let index = default_route_ifindex()?;
-                let name = name_for_ifindex(index)?;
-                Ok((index, name))
-            }
-            crate::config::InterfaceSelector::Index(index) => {
-                let name = name_for_ifindex(*index)?;
-                Ok((*index, name))
-            }
-            crate::config::InterfaceSelector::Name(name) => {
-                let name = name.to_string_lossy().to_string();
-                let index = ifindex_for_name(&name)?;
-                Ok((index, name))
-            }
-        },
-    }
 }

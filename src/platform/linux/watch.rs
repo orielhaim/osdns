@@ -16,6 +16,8 @@ use crate::platform::unix::ResourceMapper;
 use crate::watch::{DnsEvent, WatchCallback, WatchHandle};
 
 const EVENT_MASK: WatchMask = WatchMask::CLOSE_WRITE
+    .union(WatchMask::ONLYDIR)
+    .union(WatchMask::ATTRIB)
     .union(WatchMask::CREATE)
     .union(WatchMask::DELETE)
     .union(WatchMask::MOVED_FROM)
@@ -26,7 +28,6 @@ const EVENT_MASK: WatchMask = WatchMask::CLOSE_WRITE
 pub(crate) fn watch_directories(
     kind: BackendKind,
     directories: &[PathBuf],
-    initial_resources: Vec<ResourceId>,
     to_resource: ResourceMapper,
     callback: WatchCallback,
 ) -> Result<WatchHandle> {
@@ -36,16 +37,7 @@ pub(crate) fn watch_directories(
             "cannot create a watcher without a directory",
         ));
     }
-    let mut inotify = Inotify::init().map_err(|error| inotify_error(kind, error))?;
-    let mut watched: HashMap<WatchDescriptor, PathBuf> = HashMap::new();
-    for directory in directories {
-        let descriptor = inotify
-            .watches()
-            .add(directory, EVENT_MASK)
-            .map_err(|error| inotify_error(kind, error))?;
-        watched.insert(descriptor, directory.clone());
-    }
-
+    let (mut inotify, mut watched) = subscribe(kind, directories)?;
     let (cancel_read, cancel_write) =
         pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).map_err(std::io::Error::from)?;
 
@@ -57,13 +49,8 @@ pub(crate) fn watch_directories(
         .name("osdns-inotify-watch".to_string())
         .spawn(move || {
             let _lifetime = crate::watch::WatchWorker(Arc::clone(&watch_flag));
-            let _ = watched;
             let mut buffer = [0u8; 4096];
-            let seeds: HashSet<ResourceId> = initial_resources.into_iter().collect();
-            let mut known = seeds.clone();
-            for resource in initial_scan {
-                known.insert(resource);
-            }
+            let mut known = initial_scan;
             loop {
                 let mut fds = [
                     PollFd::new(&inotify, PollFlags::IN),
@@ -87,37 +74,31 @@ pub(crate) fn watch_directories(
                 let Ok(events) = inotify.read_events(&mut buffer) else {
                     break;
                 };
+                let mut rebuild = false;
                 for event in events {
-                    if event.mask.intersects(
-                        EventMask::IGNORED | EventMask::DELETE_SELF | EventMask::MOVE_SELF,
-                    ) {
+                    if watch_flag.load(Ordering::Acquire) {
                         return;
                     }
-                    if event.mask.contains(EventMask::Q_OVERFLOW) {
-                        match scan(&watched_dirs, &to_resource) {
-                            Ok(current) => {
-                                for event in resync_events(&known, &current) {
-                                    callback(&event);
-                                }
-                                known = seeds.union(&current).cloned().collect();
-                            }
-                            Err(_) => {
-                                for resource in &known {
-                                    callback(&DnsEvent::ResourceChanged {
-                                        resource: resource.clone(),
-                                    });
-                                }
-                            }
-                        }
-                        continue;
+                    if event.mask.intersects(
+                        EventMask::IGNORED
+                            | EventMask::DELETE_SELF
+                            | EventMask::MOVE_SELF
+                            | EventMask::Q_OVERFLOW,
+                    ) {
+                        rebuild = true;
+                        break;
                     }
-                    let Some(name) = event.name else {
+                    let (Some(directory), Some(name)) = (watched.get(&event.wd), event.name) else {
                         continue;
                     };
-                    let Some(directory) = watched_dirs_for_event(&watched, event.wd) else {
-                        continue;
-                    };
-                    let Some(resource) = to_resource(&directory.join(name)) else {
+                    let path = directory.join(name);
+                    if event.mask.contains(EventMask::ISDIR) && watched_dirs.contains(&path) {
+                        // A native store may only create its marker directories
+                        // on first use. Subscribe before rescanning for children.
+                        rebuild = true;
+                        break;
+                    }
+                    let Some(resource) = to_resource(&path) else {
                         continue;
                     };
                     let removed = event
@@ -135,6 +116,26 @@ pub(crate) fn watch_directories(
                     };
                     callback(&event);
                 }
+                if rebuild {
+                    let Ok(fresh) = subscribe(kind, &watched_dirs) else {
+                        break;
+                    };
+                    (inotify, watched) = fresh;
+                    let Ok(current) = scan(&watched_dirs, &to_resource) else {
+                        break;
+                    };
+                    for event in resync_events(&known, &current) {
+                        if watch_flag.load(Ordering::Acquire) {
+                            return;
+                        }
+                        callback(&event);
+                    }
+                    known = current;
+                    callback(&DnsEvent::EffectiveConfigurationChanged);
+                }
+            }
+            if !watch_flag.swap(true, Ordering::AcqRel) {
+                callback(&DnsEvent::EffectiveConfigurationChanged);
             }
         })
         .map_err(|error| Error::Platform {
@@ -143,15 +144,29 @@ pub(crate) fn watch_directories(
         })?;
 
     Ok(WatchHandle::new(flag, move || {
-        let _ = rustix::io::write(&cancel_write, b"x");
+        drop(cancel_write);
         let _ = worker.join();
     }))
 }
-fn watched_dirs_for_event(
-    watched: &HashMap<WatchDescriptor, PathBuf>,
-    descriptor: WatchDescriptor,
-) -> Option<PathBuf> {
-    watched.get(&descriptor).cloned()
+
+fn subscribe(
+    kind: BackendKind,
+    dirs: &[PathBuf],
+) -> Result<(Inotify, HashMap<WatchDescriptor, PathBuf>)> {
+    let inotify = Inotify::init().map_err(|error| inotify_error(kind, error))?;
+    let mut watched = HashMap::new();
+    for dir in dirs {
+        match inotify.watches().add(dir, EVENT_MASK) {
+            Ok(descriptor) => {
+                watched.insert(descriptor, dir.clone());
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && dirs.iter().any(|p| Some(p.as_path()) == dir.parent()) => {}
+            Err(error) => return Err(inotify_error(kind, error)),
+        }
+    }
+    Ok((inotify, watched))
 }
 
 fn scan(directories: &[PathBuf], mapper: &ResourceMapper) -> Result<HashSet<ResourceId>> {

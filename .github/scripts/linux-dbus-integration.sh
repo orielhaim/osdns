@@ -5,6 +5,8 @@ state=/run/osdns-dbus-test
 export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
 export OSDNS_TEST_INTERFACE=osdns-ci
 export OSDNS_ALLOW_SYSTEM_MUTATION=1
+unset OSDNS_LAB_BACKEND
+export RES_OPTIONS="attempts:1 timeout:1"
 
 wait_for() {
     for _ in {1..100}; do
@@ -54,14 +56,17 @@ inside_fixture() {
 }
 
 case "$1" in
-    hide-interface-scan)
+    stop-service)
         inside_fixture
-        mount -t tmpfs tmpfs /sys/class
+        stop_process service
         exit
         ;;
-    restore-interface-scan)
+    start-service)
         inside_fixture
-        umount /sys/class
+        if [[ $OSDNS_DBUS_BACKEND == nm ]] && ip link show "$OSDNS_TEST_INTERFACE" >/dev/null 2>&1; then
+            ip link delete "$OSDNS_TEST_INTERFACE"
+        fi
+        start_service
         exit
         ;;
     resolved-use-stub)
@@ -94,13 +99,20 @@ case "$1" in
         start_service
         exit
         ;;
-    resolved|nm)
+    resolved|resolved-transition|nm|nm-transition|nm-resolved)
         exec unshare --mount --net --uts --ipc --pid --fork --kill-child --mount-proc bash "$0" isolated "$@"
         ;;
     isolated)
         [[ $$ == 1 ]]
         shift
         export OSDNS_DBUS_BACKEND=$1
+        if [[ $1 == resolved-transition ]]; then
+            export OSDNS_DBUS_BACKEND=resolved OSDNS_LAB_BACKEND=resolved
+        elif [[ $1 == nm-transition ]]; then
+            export OSDNS_DBUS_BACKEND=nm OSDNS_LAB_BACKEND=nm
+        elif [[ $1 == nm-resolved ]]; then
+            export OSDNS_DBUS_BACKEND=nm OSDNS_LAB_BACKEND=nm-resolved
+        fi
         export OSDNS_DBUS_TEST_CONTROL
         OSDNS_DBUS_TEST_CONTROL=$(realpath "$0")
         ;;
@@ -137,7 +149,29 @@ if [[ $OSDNS_DBUS_BACKEND == resolved ]]; then
     ip link add "$OSDNS_TEST_INTERFACE" type dummy
     ip link set "$OSDNS_TEST_INTERFACE" up
     test_filter=matrix_systemd_resolved_lifecycle
+    if [[ ${OSDNS_LAB_BACKEND:-} == resolved ]]; then
+        echo disposable-netns >/run/osdns-lab
+        bash "$0" resolved-use-stub
+        sed -i '/^hosts:/d' /etc/nsswitch.conf
+        printf 'hosts: files dns\n' >> /etc/nsswitch.conf
+        ip addr add 192.0.2.53/32 dev lo
+        ip addr add 198.51.100.53/32 dev lo
+        ip addr add 10.0.0.1/24 dev "$OSDNS_TEST_INTERFACE"
+        ip -6 addr add 2001:db8:1::1/64 dev "$OSDNS_TEST_INTERFACE" nodad
+        ip route add default dev "$OSDNS_TEST_INTERFACE" metric 10
+        ip link add osdns-new type dummy
+        ip link set osdns-new up
+        ip addr add 10.1.0.1/24 dev osdns-new
+        ip -6 addr add 2001:db8:2::1/64 dev osdns-new nodad
+        test_filter=linux::resolved_rebind
+    fi
 else
+    # Never auto-activate host keyfiles or let a pre-existing dummy profile
+    # supply DNS in this namespace. Persist only this test's own connection.
+    for directory in /etc/NetworkManager/system-connections /etc/netplan; do
+        mkdir -p "$directory"
+        mount -t tmpfs -o mode=0700 tmpfs "$directory"
+    done
     cat >"$state/nm.conf" <<'EOF'
 [main]
 plugins=keyfile
@@ -148,8 +182,41 @@ auth-polkit=false
 enabled=false
 EOF
     test_filter=matrix_network_manager_lifecycle
+    if [[ ${OSDNS_LAB_BACKEND:-} == nm* ]]; then
+        echo disposable-netns >/run/osdns-lab
+        sed -i 's/^rc-manager=.*/rc-manager=file/' "$state/nm.conf"
+        printf '\n[keyfile]\nunmanaged-devices=interface-name:lo\n' >> "$state/nm.conf"
+        rm -f /etc/resolv.conf
+        sed -i '/^hosts:/d' /etc/nsswitch.conf
+        printf 'hosts: files dns\n' >> /etc/nsswitch.conf
+        ip addr add 192.0.2.53/32 dev lo
+        ip addr add 198.51.100.53/32 dev lo
+        test_filter=linux::nm_rebind
+        if [[ $OSDNS_LAB_BACKEND == nm-resolved ]]; then
+            sed -i 's/^dns=.*/dns=systemd-resolved/;s/^rc-manager=.*/rc-manager=unmanaged/' "$state/nm.conf"
+            mkdir -p /run/systemd/resolve/netif
+            chown -R systemd-resolve:systemd-resolve /run/systemd/resolve
+            bash "$0" resolved-use-stub
+            test_filter=linux::delegated_dns
+        fi
+        diagnose_nm() {
+            nmcli -t -f NAME,DEVICE,TYPE,FILENAME connection show --active || :
+            nmcli -f GENERAL.DEVICE,IP4.DNS,IP6.DNS device show || :
+            busctl get-property org.freedesktop.NetworkManager /org/freedesktop/NetworkManager/DnsManager org.freedesktop.NetworkManager.DnsManager Configuration || :
+            cat /etc/resolv.conf || :
+        }
+        trap diagnose_nm ERR
+    fi
 fi
 
 start_bus
+if [[ ${OSDNS_LAB_BACKEND:-} == nm-resolved ]]; then
+    /usr/lib/systemd/systemd-resolved >"$state/resolved.log" 2>&1 &
+    wait_for busctl --quiet status org.freedesktop.resolve1 >/dev/null 2>&1 || { cat "$state/resolved.log"; exit 1; }
+fi
 start_service
-"$2" --exact "$test_filter" --nocapture
+if [[ -n ${OSDNS_LAB_BACKEND:-} ]]; then
+    "$2" --ignored --exact "$test_filter" --nocapture
+else
+    "$2" --exact "$test_filter" --nocapture
+fi

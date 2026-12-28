@@ -108,11 +108,7 @@ fn recover_stale_reports_busy_for_leased_resource() {
 
 #[test]
 fn resource_ids_validate() {
-    assert!(
-        "linux:resolved:ifindex:7"
-            .parse::<osdns::ResourceId>()
-            .is_ok()
-    );
+    assert!("linux:link:ifindex:7".parse::<osdns::ResourceId>().is_ok());
     assert!(
         "windows:interface:6f4a1b2c"
             .parse::<osdns::ResourceId>()
@@ -126,6 +122,18 @@ fn resource_ids_validate() {
 }
 
 #[test]
+#[cfg(all(target_os = "windows", not(feature = "windows")))]
+fn omitted_windows_backend_never_falls_back_to_a_per_user_lock_root() {
+    assert!(matches!(
+        osdns::testing::production_lock_root(),
+        Err(osdns::Error::BackendNotCompiled(
+            osdns::BackendKind::WindowsIpHelper
+        ))
+    ));
+}
+
+#[test]
+#[cfg(not(all(target_os = "windows", not(feature = "windows"))))]
 fn production_lock_root_is_stable_across_calls() {
     let a = osdns::testing::production_lock_root().unwrap();
     let b = osdns::testing::production_lock_root().unwrap();
