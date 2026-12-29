@@ -374,14 +374,11 @@ impl Inner {
             });
         }
         let current = self.backend.readback(&identity.resource)?;
-        // A target match needs no write and grants no new ownership identity.
+        // A withdrawal can remove the source before a resolver hook fails.
+        // Matching snapshots do not establish that the change propagated.
         if self.backend.equivalent(&current, &pending.target) {
-            if let Some(previous) = &pending.evidence
-                && !self.backend.equivalent(previous, &pending.target)
-            {
-                self.backend
-                    .confirm_release(&pending.target, Some(previous))?;
-            }
+            self.backend
+                .confirm_release(&pending.target, pending.evidence.as_ref())?;
             let proof = pending
                 .evidence
                 .as_ref()

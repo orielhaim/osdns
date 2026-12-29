@@ -460,12 +460,15 @@ fn classic_failure_and_recovery() {
     // subscriber. A retry must regenerate from current external sources,
     // even when the key already disappeared before process restart.
     let libc = "/etc/resolvconf/update.d/libc";
-    for crash in [false, true] {
-        let lease = manager.apply(&desired).unwrap();
-        let owned = source(&lease);
+    let fail_libc = || {
         fs::rename(libc, "/run/saved-libc").unwrap();
         fs::write(libc, "#!/bin/sh\nexit 1\n").unwrap();
         fs::set_permissions(libc, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    for crash in [false, true] {
+        let lease = manager.apply(&desired).unwrap();
+        let owned = source(&lease);
+        fail_libc();
         let failed = lease.restore().unwrap_err();
         assert!(!owned.exists());
         expect(PUBLIC, &vpn, &[&base], false);
@@ -487,6 +490,27 @@ fn classic_failure_and_recovery() {
         expect(PUBLIC, &base, &[&vpn], false);
         assert!(manager.recover_stale().unwrap().is_empty());
     }
+
+    // Enforce recreates a missing source, then rolls it back when the hook
+    // fails. Both the rollback evidence and its target now show absence.
+    let lease = manager.apply(&desired).unwrap();
+    manager.suspend_enforce_background();
+    let owned = source(&lease);
+    fs::remove_file(&owned).unwrap();
+    fail_libc();
+    assert_eq!(
+        manager
+            .debug_reconcile(lease.resources()[0].as_str())
+            .unwrap(),
+        osdns::testing::DebugReconcile::Failed
+    );
+    assert!(!owned.exists());
+    assert!(lease.refresh().is_err());
+    expect(PUBLIC, &vpn, &[&base], false);
+    fs::rename("/run/saved-libc", libc).unwrap();
+    lease.refresh().unwrap();
+    expect(PUBLIC, &base, &[&vpn], false);
+    lease.restore().unwrap();
 
     let lease = manager.apply(&desired).unwrap();
     let path = source(&lease);
