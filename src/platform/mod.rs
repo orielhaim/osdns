@@ -1,65 +1,107 @@
-#[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+#[cfg(all(
+    any(target_os = "freebsd", target_os = "netbsd"),
+    any(feature = "openresolv", feature = "resolv-conf")
+))]
 pub(crate) mod bsd;
+#[cfg(any(
+    all(target_os = "linux", feature = "debian-resolvconf"),
+    all(
+        any(target_os = "linux", target_os = "freebsd", target_os = "netbsd"),
+        feature = "openresolv"
+    ),
+    all(target_os = "macos", feature = "macos")
+))]
+mod command;
 #[cfg(feature = "test-util")]
 pub(crate) mod fake;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos"))]
 pub(crate) mod macos;
-#[cfg(any(not(windows), feature = "test-util"))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// The conversion and effective-table parser have no Core Foundation dependencies.
+#[cfg(all(test, not(all(target_os = "macos", feature = "macos"))))]
+#[path = "macos/policy.rs"]
+mod darwin_policy;
+#[cfg(any(
+    feature = "test-util",
+    target_os = "linux",
+    all(
+        any(target_os = "freebsd", target_os = "netbsd"),
+        any(feature = "openresolv", feature = "resolv-conf")
+    )
+))]
+#[cfg_attr(
+    not(all(
+        target_os = "linux",
+        feature = "systemd-resolved",
+        feature = "network-manager",
+        feature = "resolv-conf"
+    )),
+    allow(dead_code)
+)]
 pub(crate) mod text_config;
-#[cfg(any(target_os = "freebsd", target_os = "linux", target_os = "netbsd"))]
+#[cfg(any(
+    target_os = "linux",
+    all(
+        any(target_os = "freebsd", target_os = "netbsd"),
+        any(feature = "openresolv", feature = "resolv-conf")
+    )
+))]
 pub(crate) mod unix;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows"))]
 pub(crate) mod windows;
 
-use crate::capability::{BackendKind, Capabilities, MutationGuard, OwnershipIdentity};
+use crate::capability::{BackendKind, Capabilities, OwnershipIdentity};
 use crate::config::{DnsConfig, DnsScope};
 use crate::error::{Error, Result};
 use crate::interface::InterfaceInfo;
 use crate::normalize::NormalizedConfig;
 use crate::ownership::ResourceId;
 use crate::watch::{WatchCallback, WatchHandle};
+use serde::{Deserialize, Serialize};
 
 /// An exact, opaque capture of a platform resource's native DNS state.
 ///
 /// Only the backend that produced a snapshot can interpret it. Snapshots are
 /// serialized into journals so restoration works after crashes and reboots.
 /// They must retain enough native state for lossless restoration.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PlatformSnapshot {
     pub(crate) backend: BackendKind,
     pub(crate) resource: ResourceId,
     pub(crate) data: SnapshotData,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum SnapshotData {
     #[cfg(feature = "test-util")]
     Fake(fake::FakeSnapshotData),
-    #[cfg(target_os = "linux")]
-    SystemdResolved(linux::resolved::ResolvedSnapshot),
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "systemd-resolved"))]
+    SystemdResolved(linux::resolve1::ResolvedSnapshot),
+    #[cfg(all(target_os = "linux", feature = "network-manager"))]
     NetworkManager(linux::network_manager::NmSnapshotData),
-    #[cfg(any(target_os = "freebsd", target_os = "linux", target_os = "netbsd"))]
-    Resolvconf(unix::openresolv::ResolvconfSnapshot),
-    #[cfg(any(target_os = "freebsd", target_os = "linux", target_os = "netbsd"))]
+    #[cfg(all(
+        any(target_os = "freebsd", target_os = "linux", target_os = "netbsd"),
+        any(
+            feature = "openresolv",
+            all(target_os = "linux", feature = "debian-resolvconf")
+        )
+    ))]
+    Resolvconf(unix::records::RecordSnapshot),
+    #[cfg(all(
+        any(target_os = "freebsd", target_os = "linux", target_os = "netbsd"),
+        feature = "resolv-conf"
+    ))]
     ResolvConfFile(unix::direct::DirectSnapshot),
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "macos"))]
     MacosSystemConfiguration(macos::MacosSnapshot),
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "windows"))]
     WindowsIpHelper(windows::WindowsSnapshot),
-    /// Keeps journal/snapshot types inhabited when this target has no OS
-    /// backend. Never constructed; [`select_default_backend`] fails first.
-    #[cfg(not(any(
-        feature = "test-util",
-        target_os = "freebsd",
-        target_os = "linux",
-        target_os = "netbsd",
-        target_os = "macos",
-        target_os = "windows"
-    )))]
+    // Keep the enum inhabited on builds without any native backend. This
+    // variant can neither be constructed from a journal nor serialized.
+    #[serde(skip)]
     #[allow(dead_code)]
     NoOsBackend,
 }
@@ -67,23 +109,29 @@ pub(crate) enum SnapshotData {
 /// Backend-defined evidence naming the native resource incarnation that a
 /// journal record was created against.  This is deliberately separate from
 /// [`ResourceId`], which is only the current mutation/locking target.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ResourceIdentity {
     pub(crate) backend: BackendKind,
     pub(crate) resource: ResourceId,
     pub(crate) data: IdentityData,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "systemd-resolved", feature = "network-manager")
+    ))]
+    #[serde(skip)]
     pub(crate) live_handle: Option<std::sync::Arc<std::fs::File>>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum IdentityData {
     Untracked,
     #[cfg(feature = "test-util")]
     Fake(fake::FakeIdentity),
-    #[cfg(target_os = "linux")]
-    SystemdResolved(linux::resolved::ResolvedIdentity),
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "systemd-resolved"))]
+    SystemdResolved(linux::link::Identity),
+    #[cfg(all(target_os = "linux", feature = "network-manager"))]
     NetworkManager(linux::network_manager::NmResourceIdentity),
 }
 
@@ -93,7 +141,10 @@ impl ResourceIdentity {
             backend,
             resource,
             data,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(
+                target_os = "linux",
+                any(feature = "systemd-resolved", feature = "network-manager")
+            ))]
             live_handle: None,
         }
     }
@@ -133,44 +184,6 @@ impl PlatformSnapshot {
     }
 }
 
-/// Backend-issued identity of a mutation we performed.
-///
-/// Constructed only from a mutation result. A later capture is not an
-/// [`OwnershipProof`].
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct OwnershipProof {
-    snapshot: PlatformSnapshot,
-}
-
-impl OwnershipProof {
-    pub(crate) fn issued(snapshot: PlatformSnapshot) -> Self {
-        Self { snapshot }
-    }
-
-    pub(crate) fn as_snapshot(&self) -> &PlatformSnapshot {
-        &self.snapshot
-    }
-}
-
-/// A mutation that matched the desired configuration on read-back.
-#[derive(Debug, Clone)]
-pub(crate) struct VerifiedMutation {
-    /// Durable identity when the backend issued one that still names
-    /// [`VerifiedMutation::observed`].
-    pub(crate) proof: Option<OwnershipProof>,
-    /// Semantic snapshot from the verification read.
-    pub(crate) observed: PlatformSnapshot,
-}
-
-impl VerifiedMutation {
-    pub(crate) fn persist(&self) -> PlatformSnapshot {
-        self.proof
-            .as_ref()
-            .map(|proof| proof.as_snapshot().clone())
-            .unwrap_or_else(|| self.observed.clone())
-    }
-}
-
 /// What a backend mutation actually did. The engine must not treat every
 /// `Err` as the same state: a CAS rejection is not a partial write.
 #[derive(Debug)]
@@ -192,6 +205,7 @@ pub(crate) enum MutationAttempt {
 }
 
 impl MutationAttempt {
+    #[allow(dead_code)]
     pub(crate) fn from_apply_result(result: Result<()>) -> Self {
         match result {
             Ok(_) => Self::Performed { produced: None },
@@ -200,6 +214,38 @@ impl MutationAttempt {
                 error,
                 produced: None,
             },
+        }
+    }
+}
+
+/// A native session owns its keys. Dropping it must release only those keys,
+/// including when installation or an update fails partway through.
+pub(crate) trait NativeSession: Send {
+    fn resources(&self) -> &[ResourceId];
+    fn update(&mut self, plan: &NormalizedConfig) -> Result<()>;
+    fn verify(&mut self) -> Result<crate::Verification>;
+    fn reconcile(&mut self) -> Result<()>;
+    fn close(&mut self) -> Result<()>;
+}
+
+/// An intent can map to a lifetime-bound native session or independently
+/// locked resources requiring durable evidence after the process exits.
+pub(crate) enum Plan {
+    #[allow(dead_code)]
+    Session,
+    Persistent {
+        resources: Vec<ResourceId>,
+        // A numeric selector can resolve to a new GUID even if all the
+        // current targets are independent namespace overlays.
+        pinned_guid: Option<uuid::Uuid>,
+    },
+}
+
+impl Plan {
+    pub(crate) fn single(resource: ResourceId) -> Self {
+        Self::Persistent {
+            resources: vec![resource],
+            pinned_guid: None,
         }
     }
 }
@@ -219,14 +265,75 @@ pub(crate) trait Backend: Send + Sync {
         Ok(self.capabilities())
     }
 
-    /// Maps a scope and plan to the concrete resources that would be
-    /// mutated. The engine acquires locks over all of them, in sorted order,
-    /// before any mutation.
-    fn resolve_resources(
+    fn plan(&self, intent: &DnsConfig, _lease: uuid::Uuid) -> Result<Plan> {
+        self.primary_resource(intent.scope()).map(Plan::single)
+    }
+
+    fn open_session(
         &self,
-        scope: &DnsScope,
-        plan: &NormalizedConfig,
-    ) -> Result<Vec<ResourceId>>;
+        _lease: uuid::Uuid,
+        _intent: &DnsConfig,
+    ) -> Result<Box<dyn NativeSession>> {
+        Err(Error::unsupported(
+            self.kind(),
+            "no native session ownership",
+        ))
+    }
+
+    /// Returns the public resolver configuration. It may be an aggregate,
+    /// or be assembled from multiple fields with different native owners.
+    fn snapshot(&self, scope: &DnsScope) -> Result<DnsConfig>;
+
+    /// Single-resource backends can use the same selector for planning and
+    /// read-only snapshots. Aggregates and overlays supply their own plan.
+    fn primary_resource(&self, _scope: &DnsScope) -> Result<ResourceId> {
+        Err(Error::unsupported(
+            self.kind(),
+            "no primary shared resource",
+        ))
+    }
+
+    #[allow(dead_code)]
+    fn primary_snapshot(&self, scope: &DnsScope) -> Result<PlatformSnapshot> {
+        self.capture(&self.primary_resource(scope)?)
+    }
+
+    /// Verify propagation independently of the ownership comparison. `previous`
+    /// is the snapshot immediately before the write, or the current snapshot
+    /// for a read-only check. A removed route must propagate too.
+    fn activation(
+        &self,
+        _previous: &PlatformSnapshot,
+        _plan: &NormalizedConfig,
+    ) -> Result<crate::Verification> {
+        Ok(crate::Verification::Configuration)
+    }
+
+    /// Check that a withdrawn overlay has propagated before discarding its
+    /// remaining journal evidence, including retries after partial failures.
+    fn confirm_release(
+        &self,
+        _target: &PlatformSnapshot,
+        _previous: Option<&PlatformSnapshot>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// The same backend may combine independently owned rules and shared settings.
+    fn ownership(&self, _resource: &ResourceId) -> crate::Ownership {
+        crate::Ownership::Shared
+    }
+
+    /// Called strictly on acquisition, never when verifying a live lease.
+    fn check_vacant(&self, _snapshot: &PlatformSnapshot) -> Result<()> {
+        Ok(())
+    }
+
+    /// Can a missing record be registered again? Existing foreign records
+    /// never become an overlay's restoration base, even under Enforce.
+    fn may_rebase(&self, _snapshot: &PlatformSnapshot) -> bool {
+        true
+    }
 
     fn list_interfaces(&self) -> Result<Vec<InterfaceInfo>>;
 
@@ -270,9 +377,7 @@ pub(crate) trait Backend: Send + Sync {
         identity: &ResourceIdentity,
         expected: &PlatformSnapshot,
         plan: &NormalizedConfig,
-    ) -> MutationAttempt {
-        apply_bound(self, identity, expected, plan)
-    }
+    ) -> MutationAttempt;
 
     /// Restores through the authoritative incarnation-checked operation path.
     fn restore_bound(
@@ -280,98 +385,28 @@ pub(crate) trait Backend: Send + Sync {
         identity: &ResourceIdentity,
         expected: &PlatformSnapshot,
         target: &PlatformSnapshot,
-    ) -> MutationAttempt {
-        restore_bound(self, identity, expected, target)
-    }
+    ) -> MutationAttempt;
 
     /// Reads the authoritative current state of `resource`.
     fn capture(&self, resource: &ResourceId) -> Result<PlatformSnapshot>;
-
-    /// Applies `plan` to `resource`. Must be idempotent when possible.
-    ///
-    /// A backend may perform several native mutations to express one plan.
-    /// When any step fails the backend returns `Err`, and the resource may
-    /// already be partially mutated. That is
-    /// [`MutationAttempt::Indeterminate`], never proof that nothing changed.
-    fn apply(&self, _resource: &ResourceId, _plan: &NormalizedConfig) -> Result<()> {
-        Err(Error::unsupported(
-            self.kind(),
-            "mutation requires a bound resource identity",
-        ))
-    }
 
     /// Reads the state back after a mutation for verification.
     fn readback(&self, resource: &ResourceId) -> Result<PlatformSnapshot> {
         self.capture(resource)
     }
 
-    /// Native compare-and-mutate strength. Defaults to the value advertised
-    /// in [`Capabilities::mutation_guard`].
-    fn mutation_guard(&self) -> MutationGuard {
-        self.capabilities().mutation_guard
-    }
-
-    /// Whether snapshots carry mutation identity. Defaults to
-    /// [`Capabilities::ownership_identity`].
-    fn ownership_identity(&self) -> OwnershipIdentity {
+    /// Whether a successful write issues an identity for this resource.
+    /// Mixed backends can provide stronger evidence on independent records.
+    /// The default is [`Capabilities::ownership_identity`].
+    fn ownership_identity(&self, _resource: &ResourceId) -> OwnershipIdentity {
         self.capabilities().ownership_identity
     }
 
     /// Whether `claimed` still names `current` as a state we produced.
     fn owns_current(&self, claimed: &PlatformSnapshot, current: &PlatformSnapshot) -> bool {
-        match self.ownership_identity() {
+        match self.ownership_identity(&claimed.resource) {
             OwnershipIdentity::Durable => self.proves_current(claimed, current),
             OwnershipIdentity::BestEffort => self.equivalent(claimed, current),
-        }
-    }
-
-    /// Applies `plan` only while current state still matches `expected`.
-    ///
-    /// Implemented only by backends with [`MutationGuard::CompareAndMutate`].
-    /// The default does not fall back to [`Backend::apply`]: a missing
-    /// primitive is a rejection, not a silent unguarded write.
-    fn apply_guarded(
-        &self,
-        _resource: &ResourceId,
-        _expected: &PlatformSnapshot,
-        _plan: &NormalizedConfig,
-    ) -> MutationAttempt {
-        MutationAttempt::Rejected {
-            error: Error::unsupported(
-                self.kind(),
-                "this backend has no compare-and-mutate primitive",
-            ),
-        }
-    }
-
-    /// Restores an exact previous snapshot.
-    ///
-    /// Implementations must restore only the fields they manage and merge
-    /// with unrelated native state where the platform requires it, so that
-    /// restoration never destroys changes made by other actors to unmanaged
-    /// fields.
-    fn restore(&self, _resource: &ResourceId, _snapshot: &PlatformSnapshot) -> Result<()> {
-        Err(Error::unsupported(
-            self.kind(),
-            "restoration requires a bound resource identity",
-        ))
-    }
-
-    /// Restores `target` only while current state still matches `expected`.
-    ///
-    /// Implemented only by backends with [`MutationGuard::CompareAndMutate`].
-    /// The default does not perform a read-then-write.
-    fn restore_guarded(
-        &self,
-        _resource: &ResourceId,
-        _expected: &PlatformSnapshot,
-        _target: &PlatformSnapshot,
-    ) -> MutationAttempt {
-        MutationAttempt::Rejected {
-            error: Error::unsupported(
-                self.kind(),
-                "this backend has no compare-and-mutate primitive",
-            ),
         }
     }
 
@@ -395,15 +430,9 @@ pub(crate) trait Backend: Send + Sync {
     ///
     /// Runs after [`crate::config::validate_against`] and before any lock,
     /// journal write, or OS mutation. The default is to accept everything.
-    fn validate_plan(&self, _scope: &DnsScope, _plan: &NormalizedConfig) -> Result<()> {
+    fn validate_plan(&self, _intent: &DnsConfig, _caps: &Capabilities) -> Result<()> {
         Ok(())
     }
-
-    /// Interprets a snapshot as a platform-neutral [`DnsConfig`].
-    ///
-    /// For Openresolv global snapshots this is the effective generated libc
-    /// resolver state, not the private owner-tagged source record.
-    fn public_state(&self, snapshot: &PlatformSnapshot, scope: &DnsScope) -> Result<DnsConfig>;
 
     /// Starts native change notifications for the backend's resources.
     fn start_watch(&self, callback: WatchCallback) -> Result<WatchHandle> {
@@ -424,199 +453,78 @@ pub(crate) trait Backend: Send + Sync {
     }
 }
 
-pub(crate) fn apply_bound<B: Backend + ?Sized>(
-    backend: &B,
-    identity: &ResourceIdentity,
-    expected: &PlatformSnapshot,
-    plan: &NormalizedConfig,
-) -> MutationAttempt {
-    match backend.resource_status(identity) {
-        Ok(ResourceStatus::Same) => match backend.mutation_guard() {
-            MutationGuard::CompareAndMutate => {
-                backend.apply_guarded(&identity.resource, expected, plan)
-            }
-            MutationGuard::Unconditional => match backend.readback(&identity.resource) {
-                Ok(current) if backend.equivalent(expected, &current) => {
-                    match backend.resource_status(identity) {
-                        Ok(ResourceStatus::Same) => MutationAttempt::from_apply_result(
-                            backend.apply(&identity.resource, plan),
-                        ),
-                        Ok(status) => MutationAttempt::Rejected {
-                            error: Error::ResourceIdentity {
-                                backend: backend.kind(),
-                                resource: identity.resource.clone(),
-                                message: format!(
-                                    "resource incarnation became {status:?} before mutation"
-                                ),
-                            },
-                        },
-                        Err(error) => MutationAttempt::Rejected { error },
-                    }
-                }
-                Ok(_) => MutationAttempt::Rejected {
-                    error: Error::ExternalModification {
-                        resource: identity.resource.clone(),
-                        detail: "the current state changed since it was captured".to_string(),
-                    },
-                },
-                Err(error) => MutationAttempt::Rejected { error },
-            },
-        },
-        Ok(status) => MutationAttempt::Rejected {
-            error: Error::ResourceIdentity {
-                backend: backend.kind(),
-                resource: identity.resource.clone(),
-                message: format!("resource incarnation is {status:?}; refusing mutation"),
-            },
-        },
-        Err(error) => MutationAttempt::Rejected { error },
-    }
-}
-pub(crate) fn restore_bound<B: Backend + ?Sized>(
-    backend: &B,
-    identity: &ResourceIdentity,
-    expected: &PlatformSnapshot,
-    target: &PlatformSnapshot,
-) -> MutationAttempt {
-    match backend.resource_status(identity) {
-        Ok(ResourceStatus::Same) => match backend.mutation_guard() {
-            MutationGuard::CompareAndMutate => {
-                backend.restore_guarded(&identity.resource, expected, target)
-            }
-            MutationGuard::Unconditional => match backend.readback(&identity.resource) {
-                Ok(current) if backend.owns_current(expected, &current) => {
-                    match backend.resource_status(identity) {
-                        Ok(ResourceStatus::Same) => {
-                            match backend.restore(&identity.resource, target) {
-                                Ok(()) => MutationAttempt::Performed { produced: None },
-                                Err(error) => MutationAttempt::Indeterminate {
-                                    error,
-                                    produced: None,
-                                },
-                            }
-                        }
-                        Ok(status) => MutationAttempt::Rejected {
-                            error: Error::ResourceIdentity {
-                                backend: backend.kind(),
-                                resource: identity.resource.clone(),
-                                message: format!(
-                                    "resource incarnation became {status:?} before restore"
-                                ),
-                            },
-                        },
-                        Err(error) => MutationAttempt::Rejected { error },
-                    }
-                }
-                Ok(_) => MutationAttempt::Rejected {
-                    error: Error::ExternalModification {
-                        resource: identity.resource.clone(),
-                        detail: "the current state changed since ownership was verified"
-                            .to_string(),
-                    },
-                },
-                Err(error) => MutationAttempt::Rejected { error },
-            },
-        },
-        Ok(status) => MutationAttempt::Rejected {
-            error: Error::ResourceIdentity {
-                backend: backend.kind(),
-                resource: identity.resource.clone(),
-                message: format!("resource incarnation is {status:?}; refusing restore"),
-            },
-        },
-        Err(error) => MutationAttempt::Rejected { error },
-    }
-}
-
-/// Constructs a specific backend by kind, bypassing detection. Used by the
-/// testing module and the real-backend integration matrix.
-#[cfg_attr(not(feature = "test-util"), allow(dead_code))]
-pub(crate) fn construct_backend(
-    kind: BackendKind,
+/// Selects a native backend. A preference never bypasses resolver ownership checks.
+pub(crate) fn select_backend(
     owner: &str,
+    selection: crate::BackendSelection,
 ) -> Result<std::sync::Arc<dyn Backend>> {
-    #[allow(unused_imports)]
-    use std::sync::Arc;
-    let _ = owner;
-    match kind {
-        #[cfg(target_os = "linux")]
-        BackendKind::SystemdResolved => {
-            linux::resolved::SystemdResolved::connect().map(|b| Arc::new(b) as Arc<dyn Backend>)
-        }
-        #[cfg(target_os = "linux")]
-        BackendKind::NetworkManager => linux::network_manager::NetworkManager::connect()
-            .map(|b| Arc::new(b) as Arc<dyn Backend>),
-        #[cfg(target_os = "linux")]
-        BackendKind::Resolvconf => {
-            #[cfg(feature = "test-util")]
-            let probe = std::env::var_os("OSDNS_TEST_RESOLV_CONF")
-                .map(std::path::PathBuf::from)
-                .and_then(linux::resolvconf::probe_for_test)
-                .or_else(linux::resolvconf::probe);
-            #[cfg(not(feature = "test-util"))]
-            let probe = linux::resolvconf::probe();
-            let probe = probe.ok_or_else(|| {
-                Error::BackendUnavailable(
-                    "a verified openresolv backend is not available".to_string(),
-                )
-            })?;
-            Ok(Arc::new(linux::resolvconf::new(probe, owner)))
-        }
-        #[cfg(target_os = "linux")]
-        BackendKind::ResolvConfFile => Ok(Arc::new(linux::direct::new())),
-        #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
-        BackendKind::Resolvconf => {
-            bsd::new_resolvconf(owner).map(|backend| Arc::new(backend) as Arc<dyn Backend>)
-        }
-        #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
-        BackendKind::ResolvConfFile => Ok(Arc::new(bsd::direct::new())),
-        #[cfg(target_os = "windows")]
-        BackendKind::WindowsIpHelper => Ok(Arc::new(windows::WindowsBackend::new(owner))),
-        #[cfg(target_os = "macos")]
-        BackendKind::MacosSystemConfiguration => Ok(Arc::new(macos::MacosBackend::new(owner))),
-        #[cfg(feature = "test-util")]
-        BackendKind::Fake => Ok(Arc::new(fake::FakeBackend::new())),
-        #[allow(unreachable_patterns)]
-        _ => {
-            if cfg!(any(
-                target_os = "freebsd",
-                target_os = "linux",
-                target_os = "netbsd",
-                target_os = "macos",
-                target_os = "windows"
-            )) {
-                Err(Error::BackendUnavailable(format!(
-                    "{kind} is not available on this platform"
-                )))
-            } else {
-                let _ = kind;
-                Err(Error::unsupported_platform())
-            }
-        }
+    use crate::BackendSelection;
+    let requested = match selection {
+        BackendSelection::Auto => None,
+        BackendSelection::Prefer(kind) | BackendSelection::Require(kind) => Some(kind),
+    };
+    if let BackendSelection::Require(kind) = selection
+        && !kind.is_compiled()
+    {
+        return Err(Error::BackendNotCompiled(kind));
     }
+    let backend = detect_backend(owner, requested)?;
+    if let BackendSelection::Require(kind) = selection
+        && backend.kind() != kind
+    {
+        return Err(Error::BackendUnavailable(format!(
+            "required {kind}, but the active DNS manager is {}",
+            backend.kind()
+        )));
+    }
+    Ok(backend)
 }
 
-/// Selects the platform backend based on which component actually owns DNS
-/// state (Linux and the BSDs) or the single native backend (Windows, macOS).
-///
-/// Android and other non-desktop targets have no OS backend. Detection fails
-/// with [`Error::UnsupportedPlatform`] instead of pretending to be Linux.
-pub(crate) fn select_default_backend(owner: &str) -> Result<std::sync::Arc<dyn Backend>> {
+fn detect_backend(
+    owner: &str,
+    preference: Option<BackendKind>,
+) -> Result<std::sync::Arc<dyn Backend>> {
+    let _ = (owner, preference);
     #[cfg(target_os = "linux")]
     {
-        linux::detect::select(owner)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Ok(std::sync::Arc::new(macos::MacosBackend::new(owner)))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        Ok(std::sync::Arc::new(windows::WindowsBackend::new(owner)))
+        linux::detect::select(owner, preference)
     }
     #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
     {
-        bsd::select(owner)
+        #[cfg(any(feature = "resolv-conf", feature = "openresolv"))]
+        {
+            bsd::select(owner)
+        }
+        #[cfg(not(any(feature = "resolv-conf", feature = "openresolv")))]
+        {
+            Err(Error::BackendUnavailable(
+                "no BSD DNS backend compiled".into(),
+            ))
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        #[cfg(feature = "macos")]
+        {
+            Ok(std::sync::Arc::new(macos::MacosBackend::new(owner)))
+        }
+        #[cfg(not(feature = "macos"))]
+        {
+            Err(Error::BackendNotCompiled(
+                BackendKind::MacosSystemConfiguration,
+            ))
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[cfg(feature = "windows")]
+        {
+            Ok(std::sync::Arc::new(windows::WindowsBackend::new(owner)))
+        }
+        #[cfg(not(feature = "windows"))]
+        {
+            Err(Error::BackendNotCompiled(BackendKind::WindowsIpHelper))
+        }
     }
     #[cfg(not(any(
         target_os = "freebsd",
@@ -626,46 +534,53 @@ pub(crate) fn select_default_backend(owner: &str) -> Result<std::sync::Arc<dyn B
         target_os = "windows"
     )))]
     {
-        let _ = owner;
         Err(Error::unsupported_platform())
     }
 }
 
-#[cfg(all(
-    test,
-    not(any(
-        target_os = "freebsd",
-        target_os = "linux",
-        target_os = "netbsd",
-        target_os = "macos",
-        target_os = "windows"
-    ))
-))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_backend_is_unsupported_platform() {
-        let err = select_default_backend("io.osdns.test").unwrap_err();
-        assert!(matches!(
-            err,
-            Error::UnsupportedPlatform { os } if os == std::env::consts::OS
-        ));
-        assert!(err.to_string().contains("unsupported platform"), "{err}");
-    }
-
-    #[test]
-    fn named_backend_construction_is_unsupported_platform() {
-        let err = construct_backend(BackendKind::SystemdResolved, "io.osdns.test").unwrap_err();
-        assert!(matches!(err, Error::UnsupportedPlatform { .. }));
-    }
-
-    #[test]
-    fn manager_build_fails_unsupported_platform() {
-        let err = crate::DnsManager::builder()
-            .owner("io.osdns.test")
-            .build()
-            .unwrap_err();
-        assert!(matches!(err, Error::UnsupportedPlatform { .. }), "{err:?}");
+/// Explicit construction for isolated platform tests. Never used for runtime selection.
+#[cfg(feature = "test-util")]
+pub(crate) fn construct_backend(
+    kind: BackendKind,
+    owner: &str,
+) -> Result<std::sync::Arc<dyn Backend>> {
+    use std::sync::Arc;
+    let _ = owner;
+    match kind {
+        #[cfg(all(target_os = "linux", feature = "systemd-resolved"))]
+        BackendKind::SystemdResolved => Ok(Arc::new(linux::resolved::SystemdResolved::connect()?)),
+        #[cfg(all(target_os = "linux", feature = "network-manager"))]
+        BackendKind::NetworkManager => {
+            Ok(Arc::new(linux::network_manager::NetworkManager::connect()?))
+        }
+        #[cfg(all(
+            target_os = "linux",
+            any(feature = "openresolv", feature = "debian-resolvconf")
+        ))]
+        BackendKind::Openresolv | BackendKind::DebianResolvconf if kind.is_compiled() => {
+            unix::records::new(
+                kind,
+                owner,
+                std::env::var_os("OSDNS_TEST_RESOLV_CONF").map(Into::into),
+            )
+        }
+        #[cfg(all(target_os = "linux", feature = "resolv-conf"))]
+        BackendKind::ResolvConfFile => Ok(Arc::new(linux::direct::new())),
+        #[cfg(all(
+            any(target_os = "freebsd", target_os = "netbsd"),
+            feature = "openresolv"
+        ))]
+        BackendKind::Openresolv => unix::records::new(kind, owner, None),
+        #[cfg(all(
+            any(target_os = "freebsd", target_os = "netbsd"),
+            feature = "resolv-conf"
+        ))]
+        BackendKind::ResolvConfFile => Ok(Arc::new(bsd::direct::new())),
+        #[cfg(all(target_os = "windows", feature = "windows"))]
+        BackendKind::WindowsIpHelper => Ok(Arc::new(windows::WindowsBackend::new(owner))),
+        #[cfg(all(target_os = "macos", feature = "macos"))]
+        BackendKind::MacosSystemConfiguration => Ok(Arc::new(macos::MacosBackend::new(owner))),
+        BackendKind::Fake => Ok(Arc::new(fake::FakeBackend::new())),
+        _ => Err(Error::BackendNotCompiled(kind)),
     }
 }

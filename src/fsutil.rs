@@ -28,7 +28,10 @@ pub(crate) fn ensure_private_dir(path: &Path) -> Result<private_fs::PrivateDir> 
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd"))]
+#[cfg(all(
+    feature = "resolv-conf",
+    any(target_os = "linux", target_os = "freebsd", target_os = "netbsd")
+))]
 pub(crate) fn fsync_dir(path: &Path) -> io::Result<()> {
     std::fs::File::open(path)?.sync_all()
 }

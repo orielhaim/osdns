@@ -459,7 +459,10 @@ fn pending_compensation_journal_repair_blocks_mutation() {
     let generation = fixture.fake.generation(IFACE1).unwrap();
     let record = journal_record_json(&fixture.dir);
     assert_eq!(record["phase"], "Prepared");
-    assert_eq!(record["applied"]["data"]["generation"].as_u64(), generation);
+    assert_eq!(
+        record["applied"]["data"]["fake"]["generation"].as_u64(),
+        generation
+    );
     fixture.manager.set_journal_fail_after_io(false);
     fixture.manager.set_journal_fail_writes(true);
     assert_eq!(
@@ -763,11 +766,11 @@ fn overlay_is_transactional_across_crash(#[case] rebase: bool) {
     assert!(record["applied"].is_null());
     if rebase {
         assert_eq!(
-            record["before"]["data"]["state"]["Configured"]["nameservers"][0],
+            record["before"]["data"]["fake"]["state"]["Configured"]["nameservers"][0],
             "9.9.9.9"
         );
     } else {
-        assert_eq!(record["before"]["data"]["state"], "Empty");
+        assert_eq!(record["before"]["data"]["fake"]["state"], "Empty");
     }
 
     fixture
@@ -839,7 +842,7 @@ fn rebase_journal_write_failure_defers_and_preserves_external_state() {
     let record = journal_record_json(&fixture.dir);
     assert_eq!(record["phase"], "Applied");
     assert_eq!(
-        record["applied"]["data"]["state"]["Configured"]["nameservers"][0],
+        record["applied"]["data"]["fake"]["state"]["Configured"]["nameservers"][0],
         "1.1.1.1"
     );
 
@@ -852,7 +855,7 @@ fn rebase_journal_write_failure_defers_and_preserves_external_state() {
     );
     let record = journal_record_json(&fixture.dir);
     assert_eq!(
-        record["before"]["data"]["state"]["Configured"]["nameservers"][0],
+        record["before"]["data"]["fake"]["state"]["Configured"]["nameservers"][0],
         "9.9.9.9"
     );
     lease.restore().unwrap();
@@ -892,7 +895,7 @@ fn failed_rebase_rollback_preserves_external_base(#[case] finalize_live: bool) {
     let record = journal_record_json(&fixture.dir);
     assert_eq!(record["phase"], "Prepared");
     assert_eq!(
-        record["before"]["data"]["state"]["Configured"]["nameservers"][0],
+        record["before"]["data"]["fake"]["state"]["Configured"]["nameservers"][0],
         "9.9.9.9"
     );
 
@@ -1183,7 +1186,7 @@ fn equivalent_rewrite_is_not_still_ours(#[case] after_update: bool) {
         DebugReconcile::Deferred
     );
     assert_eq!(
-        journal_record_json(&fixture.dir)["applied"]["data"]["generation"],
+        journal_record_json(&fixture.dir)["applied"]["data"]["fake"]["generation"],
         serde_json::json!(ours)
     );
     assert_eq!(fixture.fake.generation(IFACE1).unwrap(), Some(external));
@@ -1271,7 +1274,7 @@ fn ambiguous_rebase_journal_rollback_blocks_mutation_until_repaired(
     let durable = journal_record_json(&fixture.dir);
     if rollback_rejected {
         assert_eq!(
-            durable["before"]["data"]["state"]["Configured"]["nameservers"][0],
+            durable["before"]["data"]["fake"]["state"]["Configured"]["nameservers"][0],
             "9.9.9.9"
         );
     }

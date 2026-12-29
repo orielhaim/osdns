@@ -9,11 +9,7 @@ use crate::error::{Error, Result};
 ///
 /// Values are normalized once at the API boundary: IDNA (UTS #46) to ASCII,
 /// lowercase, no trailing dot, RFC 1035 label and length rules. The root
-/// domain is the empty name and renders as `.`; it selects the default route
-/// on backends that support it (systemd-resolved, Windows NRPT). macOS
-/// scoped resolvers cannot represent the root - use
-/// [`DnsConfigBuilder::default_route`](crate::DnsConfigBuilder::default_route)
-/// there instead.
+/// domain renders as `.` and denotes a catch-all on supporting backends.
 ///
 /// Parses with [`DnsSuffix::parse`] or `"<name>".parse::<DnsSuffix>()`;
 /// invalid names fail with [`Error::InvalidConfig`](crate::Error).
@@ -134,9 +130,22 @@ fn normalize_domain(input: &str) -> Result<String> {
 /// backend. This is an internal type: it exists so journals can record the
 /// exact desired semantics and backends can compare state against them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct NormalizedConfig {
+    pub(crate) preference: crate::Preference,
+    pub(crate) priority: Option<u32>,
     pub(crate) nameservers: Vec<IpAddr>,
     pub(crate) search_domains: Vec<crate::normalize::DnsSuffix>,
     pub(crate) routing_domains: Vec<crate::normalize::DnsSuffix>,
     pub(crate) default_route: Option<bool>,
+}
+
+impl NormalizedConfig {
+    /// A nonempty suffix list without a catch-all is routing-only unless
+    /// default participation is also explicitly requested.
+    pub fn is_split_only(&self) -> bool {
+        !self.routing_domains.is_empty()
+            && self.default_route != Some(true)
+            && !self.routing_domains.iter().any(DnsSuffix::is_root)
+    }
 }

@@ -48,6 +48,8 @@ pub enum TxPoint {
     AfterRestoreRestore,
     /// After the journal record was removed at the end of restore.
     AfterRestoreJournal,
+    /// After scanning recovery candidates, before obtaining any resource lock.
+    AfterRecoveryScan,
     /// After the current state was read at the start of journal recovery.
     AfterRecoveryReadback,
     /// After the recovery restore of the original snapshot.

@@ -20,9 +20,9 @@ pub enum BackendKind {
     /// NetworkManager via its D-Bus API.
     NetworkManager,
     /// The Openresolv implementation of the `resolvconf(8)` utility.
-    ///
-    /// Classic Debian `resolvconf` is not supported by this backend kind.
-    Resolvconf,
+    Openresolv,
+    /// Debian classic resolvconf, with native interface ordering.
+    DebianResolvconf,
     /// Direct manipulation of `/etc/resolv.conf`.
     ResolvConfFile,
     /// The Windows IP Helper API (`GetInterfaceDnsSettings` et al.).
@@ -32,11 +32,39 @@ pub enum BackendKind {
     /// In-memory backend used by the `test-util` feature for tests.
     ///
     /// Never selected for real managers; construct it explicitly through
-    /// [`FakeDns`](crate::testing::FakeDns) in tests.
+    /// `testing::FakeDns` in tests.
     Fake,
 }
 
 impl BackendKind {
+    /// Whether the native implementation is available in this build and on this target.
+    pub const fn is_compiled(self) -> bool {
+        match self {
+            Self::SystemdResolved => cfg!(all(target_os = "linux", feature = "systemd-resolved")),
+            Self::NetworkManager => cfg!(all(target_os = "linux", feature = "network-manager")),
+            Self::DebianResolvconf => cfg!(all(target_os = "linux", feature = "debian-resolvconf")),
+            Self::Openresolv => cfg!(all(
+                any(
+                    target_os = "linux",
+                    target_os = "freebsd",
+                    target_os = "netbsd"
+                ),
+                feature = "openresolv"
+            )),
+            Self::ResolvConfFile => cfg!(all(
+                any(
+                    target_os = "linux",
+                    target_os = "freebsd",
+                    target_os = "netbsd"
+                ),
+                feature = "resolv-conf"
+            )),
+            Self::MacosSystemConfiguration => cfg!(all(target_os = "macos", feature = "macos")),
+            Self::WindowsIpHelper => cfg!(all(target_os = "windows", feature = "windows")),
+            Self::Fake => cfg!(feature = "test-util"),
+        }
+    }
+
     /// Returns `true` for real operating-system backends and `false` for the
     /// in-memory test backend.
     pub fn is_real(&self) -> bool {
@@ -49,7 +77,8 @@ impl fmt::Display for BackendKind {
         let name = match self {
             BackendKind::SystemdResolved => "systemd-resolved",
             BackendKind::NetworkManager => "network-manager",
-            BackendKind::Resolvconf => "resolvconf",
+            BackendKind::Openresolv => "openresolv",
+            BackendKind::DebianResolvconf => "debian-resolvconf",
             BackendKind::ResolvConfFile => "resolv-conf-file",
             BackendKind::WindowsIpHelper => "windows-ip-helper",
             BackendKind::MacosSystemConfiguration => "macos-system-configuration",
@@ -59,22 +88,74 @@ impl fmt::Display for BackendKind {
     }
 }
 
-/// Describes what the active backend can actually guarantee.
-///
-/// Returned by [`DnsManager::capabilities`](crate::DnsManager::capabilities).
-/// Configuration is rejected with [`Error::Unsupported`](crate::Error) before
-/// any mutation when the backend cannot represent it. Never assume two
-/// backends behave identically: these fields exist precisely because they do
-/// not.
-///
-/// Linux: systemd-resolved mutations are unconditional and best-effort.
-/// NetworkManager can compare-and-mutate on applied-connection
-/// `version_id` but Reapply does not return the resulting version, so
-/// ownership identity is best-effort. Openresolv owns a global source record;
-/// it does not provide per-interface routing through libc. Openresolv,
-/// `/etc/resolv.conf`, Windows, and macOS are unconditional and best-effort. Check
-/// [`Capabilities::mutation_guard`] and
-/// [`Capabilities::ownership_identity`].
+/// How the native DNS resource is released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub enum Ownership {
+    /// Closing the native session releases the configuration, even on process exit.
+    Session,
+    /// An independent named record. Removing it exposes current system inputs.
+    Overlay,
+    /// Existing settings. Restoration needs a before image and ownership checks.
+    Shared,
+}
+
+/// How a capability is supplied on the current host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Support {
+    /// This mechanism cannot express the request.
+    Unsupported,
+    /// Provided by the backend itself.
+    Native,
+    /// Depends on a verified subscriber or service configuration.
+    Conditional {
+        /// Whether the dependency was verified at the last probe.
+        available: bool,
+        /// The relevant host dependency.
+        requirement: &'static str,
+    },
+}
+
+impl Support {
+    /// Whether this capability can be used at the time of the probe.
+    pub fn available(self) -> bool {
+        matches!(
+            self,
+            Self::Native
+                | Self::Conditional {
+                    available: true,
+                    ..
+                }
+        )
+    }
+}
+
+/// Evidence a backend can obtain after writing the DNS settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub enum Verification {
+    /// Only the configured native fields are observable.
+    Configuration,
+    /// Resolver ordering in the generated configuration can be inspected.
+    ResolverOrder,
+    /// Resolver selection and a subscriber's generated forwarding rules can be inspected.
+    ForwardingRules,
+}
+
+/// Policy for selecting a compiled, suitable DNS backend.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum BackendSelection {
+    /// Follow the host's active DNS manager.
+    #[default]
+    Auto,
+    /// Use this backend when it can manage the active resolver path, otherwise autodetect.
+    Prefer(BackendKind),
+    /// Fail if the requested backend is absent or unsuitable.
+    Require(BackendKind),
+}
+
+/// Current backend guarantees. Reprobe when a service or subscriber changes.
+/// DNS configuration does not establish a traffic isolation boundary.
 ///
 /// The struct is `#[non_exhaustive]`: construct with [`Capabilities::new`]
 /// plus `with_*` builders, never with a literal.
@@ -91,8 +172,19 @@ pub struct Capabilities {
     pub per_interface_dns: bool,
     /// Whether search domains can be configured.
     pub search_domains: bool,
-    /// Whether routing domains (split DNS) can be configured.
-    pub split_dns: bool,
+    /// Runtime support for domain-specific routing.
+    pub split_dns: Support,
+    /// Whether a routing suffix may be omitted from the search list.
+    /// Some subscribers require every routed domain to be searchable.
+    pub routing_only: Support,
+    /// Runtime support for excluding competing sources from the backend's output.
+    pub exclusive: Support,
+    /// Whether explicit numeric resolver priority is supported.
+    pub priority: bool,
+    /// How the preferred default DNS resource is owned.
+    pub ownership: Ownership,
+    /// Strongest resolver evidence this backend checks, short of sending a query.
+    pub verification: Verification,
     /// Whether explicit default-route semantics (`default_route`) can be
     /// faithfully represented. When `false`, any config with
     /// `default_route.is_some()` is rejected with
@@ -120,13 +212,27 @@ impl Capabilities {
             global_dns: false,
             per_interface_dns: false,
             search_domains: false,
-            split_dns: false,
+            split_dns: Support::Unsupported,
+            routing_only: Support::Unsupported,
+            exclusive: Support::Unsupported,
+            priority: false,
+            ownership: Ownership::Shared,
+            verification: Verification::Configuration,
             default_route: false,
             watch: false,
             cache_flush: false,
             mutation_guard: MutationGuard::Unconditional,
             ownership_identity: OwnershipIdentity::BestEffort,
             resource_binding: ResourceBinding::StableTarget,
+        }
+    }
+
+    /// Resolves the portable default target without choosing a physical interface.
+    pub fn default_scope(&self) -> crate::DnsScope {
+        if self.global_dns {
+            crate::DnsScope::Global
+        } else {
+            crate::DnsScope::Interface(crate::InterfaceSelector::Default)
         }
     }
 
@@ -156,7 +262,12 @@ impl Capabilities {
 
     /// Sets [`Capabilities::split_dns`].
     pub fn with_split_dns(mut self, enabled: bool) -> Self {
-        self.split_dns = enabled;
+        self.split_dns = if enabled {
+            Support::Native
+        } else {
+            Support::Unsupported
+        };
+        self.routing_only = self.split_dns;
         self
     }
 

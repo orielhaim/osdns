@@ -56,18 +56,30 @@ fn builder_rejects_unspecified_nameservers() {
 }
 
 #[test]
-fn builder_rejects_global_scope_misuse() {
-    let result = DnsConfig::builder(DnsScope::Global)
+fn global_routing_is_independent_of_search_and_default() {
+    let policy = DnsConfig::builder(DnsScope::Global)
         .nameserver(ip("1.1.1.1"))
         .routing_domain("internal.example")
-        .build();
-    assert!(matches!(result, Err(Error::InvalidConfig(_))));
-
-    let result = DnsConfig::builder(DnsScope::Global)
-        .nameserver(ip("1.1.1.1"))
         .default_route(true)
-        .build();
-    assert!(matches!(result, Err(Error::InvalidConfig(_))));
+        .build()
+        .unwrap();
+    assert!(policy.search_domains().is_empty());
+    assert_eq!(policy.routing_domains()[0].as_str(), "internal.example");
+    assert_eq!(policy.default_route(), Some(true));
+    assert!(
+        DnsConfig::builder(DnsScope::Global)
+            .routing_domain(".")
+            .nameserver(ip("1.1.1.1"))
+            .default_route(false)
+            .build()
+            .is_err()
+    );
+    assert!(
+        DnsConfig::builder(DnsScope::Global)
+            .search_domain(".")
+            .build()
+            .is_err()
+    );
 }
 
 #[test]
@@ -195,7 +207,7 @@ fn builder_rejects_bad_owner() {
     assert!(matches!(err, Error::InvalidConfig(_)));
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "windows"))]
 #[test]
 fn native_read_only_manager_does_not_initialize_state_storage() {
     let temp = tempfile::tempdir().unwrap();

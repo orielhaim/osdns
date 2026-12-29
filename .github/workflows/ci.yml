@@ -90,23 +90,58 @@ jobs:
       - name: Clippy / tracing
         run: cargo clippy --locked --all-targets --features tracing --no-deps -- -D warnings
 
-      - name: Test / default
-        run: cargo test --locked
+      - uses: taiki-e/install-action@nextest
 
-      - name: Test / all features
-        run: cargo test --locked --all-features
+      - name: Nextest / default
+        run: cargo nextest run --workspace --locked --profile ci
+
+      - name: Nextest / all features
+        run: cargo nextest run --workspace --locked --all-features --profile ci-all
+
+      - name: Nextest / no native backends
+        run: cargo nextest run --workspace --locked --no-default-features --profile ci-minimal
+
+      - name: Upload Nextest reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: nextest-${{ matrix.os }}
+          path: target/nextest/ci*/junit.xml
+          if-no-files-found: warn
+
+      - name: Doctests / all feature modes
+        shell: bash
+        run: |
+          cargo test --doc --workspace --locked
+          cargo test --doc --workspace --locked --all-features
+          cargo test --doc --workspace --locked --no-default-features
+
+      - name: Stress ownership and watcher transitions
+        if: ${{ runner.os == 'Linux' }}
+        run: >-
+          cargo nextest run --workspace --locked --all-features --stress-count 5
+          --status-level fail --no-tests fail
+          -E 'binary(=races) | binary(=transitions) | binary(=watch_storm)'
+
+      - name: Linux feature matrix and production dependency isolation
+        if: ${{ runner.os == 'Linux' }}
+        run: bash .github/scripts/linux-features.sh
 
       - name: Integration / Linux DNS services and D-Bus restart
         if: ${{ runner.os == 'Linux' }}
         shell: bash
         run: |
           set -euo pipefail
-          matrix=$(cargo test --locked --all-features --test backend_matrix --no-run --message-format=json |
-            jq -r 'select(.reason == "compiler-artifact" and .target.name == "backend_matrix" and .executable != null) | .executable')
-          sudo bash .github/scripts/linux-dbus-integration.sh resolved "$matrix"
           work=$(mktemp -d)
           trap 'sudo rm -rf "$work"' EXIT
           chmod 755 "$work"
+          runner=$(command -v cargo-nextest)
+          archive="$work/dbus.tar.zst"
+          cargo nextest archive --locked --all-features --test backend_matrix --test dns_lab \
+            --archive-file "$archive"
+          for profile in resolved resolved-transition; do
+            sudo bash .github/scripts/linux-dbus-integration.sh "$profile" "$archive" "$runner"
+          done
           mkdir -p "$work/packages/partial" "$work/nm"
           sudo apt-get update
           sudo apt-get -o Dir::Cache::archives="$work/packages" install \
@@ -114,9 +149,11 @@ jobs:
           for package in "$work"/packages/*.deb; do
             dpkg-deb -x "$package" "$work/nm"
           done
-          sudo env PATH="$work/nm/usr/sbin:$work/nm/usr/bin:$PATH" \
-            LD_LIBRARY_PATH="$work/nm/usr/lib/$(gcc -print-multiarch)" \
-            bash .github/scripts/linux-dbus-integration.sh nm "$matrix"
+          for profile in nm nm-transition nm-resolved; do
+            sudo env PATH="$work/nm/usr/sbin:$work/nm/usr/bin:$PATH" \
+              LD_LIBRARY_PATH="$work/nm/usr/lib/$(gcc -print-multiarch)" \
+              bash .github/scripts/linux-dbus-integration.sh "$profile" "$archive" "$runner"
+          done
 
       - name: Integration / Windows
         if: ${{ runner.os == 'Windows' }}
@@ -125,23 +162,10 @@ jobs:
 
       - name: Integration / macOS
         if: ${{ runner.os == 'macOS' }}
-        shell: bash
-        run: |
-          sudo env \
-            PATH="$PATH" \
-            RUSTFLAGS="$RUSTFLAGS" \
-            RUSTUP_HOME="$HOME/.rustup" \
-            CARGO_HOME="$HOME/.cargo" \
-            RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN" \
-            OSDNS_ALLOW_SYSTEM_MUTATION=1 \
-            cargo test \
-              --locked \
-              --all-features \
-              --test backend_matrix \
-              --test macos \
-              -- \
-              --nocapture \
-              --test-threads=1
+        env:
+          OSDNS_ALLOW_SYSTEM_MUTATION: "1"
+          OSDNS_LAB_BACKEND: disposable-macos
+        run: bash tools/dns-lab/macos.sh --smoke
 
       - name: Prepare cross-check / Linux
         if: ${{ runner.os == 'Linux' }}
@@ -171,9 +195,7 @@ jobs:
 
       - name: Cross-check / Linux -> FreeBSD x86_64
         if: ${{ runner.os == 'Linux' }}
-        run: |
-          cargo check --locked --target x86_64-unknown-freebsd --all-features
-          cargo check --locked --target x86_64-unknown-freebsd --all-features --features notify/freebsd_inotify
+        run: cargo check --locked --target x86_64-unknown-freebsd --all-features
 
       - name: Cross-check / Linux -> NetBSD x86_64
         if: ${{ runner.os == 'Linux' }}
@@ -260,74 +282,18 @@ jobs:
           copyback: false
           prepare: |
             pkg update -f
-            pkg install -y rust ca_root_nss openresolv
+            pkg install -y rust ca_root_nss openresolv nextest
           run: |
             set -eu
             cargo fmt --all --check
             cargo clippy --locked --all-targets --all-features -- -D warnings
-            cargo test --locked --all-features
+            for backend in openresolv resolv-conf; do
+              cargo clippy --locked --all-targets --no-default-features --features "$backend" -- -D warnings
+            done
+            cargo nextest run --workspace --locked --all-features --profile ci-all
+            cargo test --doc --workspace --locked --all-features
 
-            resolvconf=/usr/local/sbin/resolvconf
-            test -x "$resolvconf"
-            nameserver=$(awk '$1 == "nameserver" && $2 !~ /^127\./ && $2 != "::1" { print $2; exit }' /etc/resolv.conf)
-            test -n "$nameserver"
-            work=$(mktemp -d)
-            tar -cpf "$work/live.tar" -C /etc resolv.conf
-            cp -p /etc/resolv.conf "$work/base"
-            rm -f /etc/resolv.conf
-            "$resolvconf" -a osdns-ci < "$work/base"
-            cleanup_openresolv() {
-              "$resolvconf" -d osdns-ci -f >/dev/null 2>&1 || true
-              tar -xpf "$work/live.tar" -C /etc
-              rm -rf "$work"
-            }
-            trap cleanup_openresolv EXIT HUP INT TERM
-            OSDNS_ALLOW_SYSTEM_MUTATION=1 cargo test --locked --all-features --test backend_matrix matrix_bsd_openresolv -- --nocapture --test-threads=1
-            cleanup_openresolv
-            trap - EXIT HUP INT TERM
-            work=$(mktemp -d)
-
-            tar -cpf "$work/direct.tar" -C /etc resolv.conf
-            cleanup_direct() {
-              rm -f /etc/resolv.conf
-              tar -xpf "$work/direct.tar" -C /etc
-            }
-            trap cleanup_direct EXIT HUP INT TERM
-            rm -f /etc/resolv.conf
-            printf 'nameserver %s\n' "$nameserver" > /etc/resolv.conf
-            chmod 0644 /etc/resolv.conf
-            if [ "$(uname -s)" = FreeBSD ]; then
-              chflags 0 /etc/resolv.conf
-            fi
-            OSDNS_ALLOW_SYSTEM_MUTATION=1 cargo test --locked --all-features --test backend_matrix matrix_bsd_direct -- --nocapture --test-threads=1
-            cleanup_direct
-            trap - EXIT HUP INT TERM
-
-            custom=/var/run/resolvconf-osdns-ci
-            had_config=0
-            if [ -f /etc/resolvconf.conf ]; then
-              cp -p /etc/resolvconf.conf "$work/resolvconf.conf"
-              had_config=1
-            fi
-            tar -cpf "$work/custom-live.tar" -C /etc resolv.conf
-            rm -rf "$custom"
-            printf 'state_dir=%s\nresolv_conf=/etc/resolv.conf\nresolvconf=YES\n' "$custom" > /etc/resolvconf.conf
-            rm -f /etc/resolv.conf
-            printf 'nameserver %s\n' "$nameserver" | "$resolvconf" -a osdns-ci-custom
-            cleanup_custom() {
-              "$resolvconf" -d osdns-ci-custom -f >/dev/null 2>&1 || true
-              if [ "$had_config" -eq 1 ]; then
-                cp -p "$work/resolvconf.conf" /etc/resolvconf.conf
-              else
-                rm -f /etc/resolvconf.conf
-              fi
-              tar -xpf "$work/custom-live.tar" -C /etc
-              rm -rf "$custom" "$work"
-            }
-            trap cleanup_custom EXIT HUP INT TERM
-            OSDNS_BSD_CUSTOM_STATE=1 cargo test --locked --all-features --test backend_matrix matrix_bsd_custom_openresolv_state_is_refused -- --exact --nocapture
-            cleanup_custom
-            trap - EXIT HUP INT TERM
+            OSDNS_ALLOW_SYSTEM_MUTATION=1 OSDNS_LAB_BACKEND=disposable-freebsd sh tools/dns-lab/bsd.sh
 
   netbsd:
     name: NetBSD 11.0 x86_64
@@ -350,76 +316,24 @@ jobs:
           prepare: |
             /usr/sbin/pkg_add -u rust-bin
             /usr/sbin/pkg_add -u ca-certificates
+            /usr/sbin/pkg_add -u cargo-nextest
           run: |
             set -eu
+            # Nextest lists binaries before test-group limits apply.
+            export TOKIO_WORKER_THREADS=1
             cargo fmt --all --check
             cargo clippy --locked --all-targets --all-features -- -D warnings
-            cargo test --locked --all-features
+            for backend in openresolv resolv-conf; do
+              cargo clippy --locked --all-targets --no-default-features --features "$backend" -- -D warnings
+            done
+            cargo nextest run --workspace --locked --all-features --profile ci-all
+            cargo test --doc --workspace --locked --all-features
 
-            resolvconf=$(command -v resolvconf)
-            nameserver=$(awk '$1 == "nameserver" && $2 !~ /^127\./ && $2 != "::1" { print $2; exit }' /etc/resolv.conf)
-            test -n "$nameserver"
-            work=$(mktemp -d)
-            tar -cpf "$work/live.tar" -C /etc resolv.conf
-            cp -p /etc/resolv.conf "$work/base"
-            rm -f /etc/resolv.conf
-            "$resolvconf" -a osdns-ci < "$work/base"
-            cleanup_openresolv() {
-              "$resolvconf" -d osdns-ci -f >/dev/null 2>&1 || true
-              tar -xpf "$work/live.tar" -C /etc
-              rm -rf "$work"
-            }
-            trap cleanup_openresolv EXIT HUP INT TERM
-            OSDNS_ALLOW_SYSTEM_MUTATION=1 cargo test --locked --all-features --test backend_matrix matrix_bsd_openresolv -- --nocapture --test-threads=1
-            cleanup_openresolv
-            trap - EXIT HUP INT TERM
-            work=$(mktemp -d)
-
-            tar -cpf "$work/direct.tar" -C /etc resolv.conf
-            cleanup_direct() {
-              rm -f /etc/resolv.conf
-              tar -xpf "$work/direct.tar" -C /etc
-            }
-            trap cleanup_direct EXIT HUP INT TERM
-            rm -f /etc/resolv.conf
-            printf 'nameserver %s\n' "$nameserver" > /etc/resolv.conf
-            chmod 0644 /etc/resolv.conf
-            if [ "$(uname -s)" = FreeBSD ]; then
-              chflags 0 /etc/resolv.conf
-            fi
-            OSDNS_ALLOW_SYSTEM_MUTATION=1 cargo test --locked --all-features --test backend_matrix matrix_bsd_direct -- --nocapture --test-threads=1
-            cleanup_direct
-            trap - EXIT HUP INT TERM
-
-            custom=/var/run/resolvconf-osdns-ci
-            had_config=0
-            if [ -f /etc/resolvconf.conf ]; then
-              cp -p /etc/resolvconf.conf "$work/resolvconf.conf"
-              had_config=1
-            fi
-            tar -cpf "$work/custom-live.tar" -C /etc resolv.conf
-            rm -rf "$custom"
-            printf 'state_dir=%s\nresolv_conf=/etc/resolv.conf\nresolvconf=YES\n' "$custom" > /etc/resolvconf.conf
-            rm -f /etc/resolv.conf
-            printf 'nameserver %s\n' "$nameserver" | "$resolvconf" -a osdns-ci-custom
-            cleanup_custom() {
-              "$resolvconf" -d osdns-ci-custom -f >/dev/null 2>&1 || true
-              if [ "$had_config" -eq 1 ]; then
-                cp -p "$work/resolvconf.conf" /etc/resolvconf.conf
-              else
-                rm -f /etc/resolvconf.conf
-              fi
-              tar -xpf "$work/custom-live.tar" -C /etc
-              rm -rf "$custom" "$work"
-            }
-            trap cleanup_custom EXIT HUP INT TERM
-            OSDNS_BSD_CUSTOM_STATE=1 cargo test --locked --all-features --test backend_matrix matrix_bsd_custom_openresolv_state_is_refused -- --exact --nocapture
-            cleanup_custom
-            trap - EXIT HUP INT TERM
+            OSDNS_ALLOW_SYSTEM_MUTATION=1 OSDNS_LAB_BACKEND=disposable-netbsd sh tools/dns-lab/bsd.sh
 
   release-checks:
     name: Release checks
-    needs: [verify, freebsd, netbsd, openresolv, classic-resolvconf]
+    needs: [verify, freebsd, netbsd, resolver-lab]
     runs-on: ubuntu-latest
     timeout-minutes: 35
 
@@ -449,7 +363,7 @@ jobs:
       - name: SemVer
         run: cargo semver-checks check-release --manifest-path Cargo.toml
 
-      - name: Feature powerset
+      - name: Individual features without dev dependencies
         run: cargo hack check --each-feature --no-dev-deps --offline
 
       - name: Documentation
@@ -468,116 +382,20 @@ jobs:
       - name: Smoke-test benchmarks
         run: cargo bench --locked --features test-util --bench engine --bench data_structures -- --test
 
-  openresolv:
-    name: Openresolv integration
-    needs: verify
+  resolver-lab:
+    name: Linux resolver paths and network transitions
+    needs: preflight
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-
-    container: debian:trixie
-
+    timeout-minutes: 25
     steps:
-      - name: Install system dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            ca-certificates \
-            build-essential \
-            git \
-            openresolv
-
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - uses: taiki-e/install-action@v2.87.7
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
         with:
-          tool: rust@1.98.1
-          fallback: none
-
-      - name: Configure openresolv
-        run: |
-          sed -i '/^[[:space:]]*resolv_conf[[:space:]]*=/d' /etc/resolvconf.conf
-          echo 'resolv_conf=/tmp/osdns-resolv.conf' >> /etc/resolvconf.conf
-          echo 'resolv_conf_local_only=NO' >> /etc/resolvconf.conf
-          resolvconf -a osdns-ci < /etc/resolv.conf
-
-      - name: Integration / openresolv
-        run: |
-          cargo test \
-            --locked \
-            --all-features \
-            --test backend_matrix \
-            matrix_resolvconf_lifecycle \
-            -- \
-            --exact \
-            --nocapture
-        env:
-          OSDNS_ALLOW_SYSTEM_MUTATION: "1"
-          OSDNS_TEST_RESOLV_CONF: /tmp/osdns-resolv.conf
-
-      - name: Reject incompatible journal schemas
-        run: |
-          cargo test --locked --all-features --test journal incompatible_published_schemas_are_retained_without_mutation
-
-      - name: Integration / openresolv passthrough rejection
-        run: |
-          sed -i 's#^resolv_conf=.*#resolv_conf=/etc/resolv.conf#' /etc/resolvconf.conf
-          echo 'resolv_conf_passthrough=YES' >> /etc/resolvconf.conf
-          printf 'nameserver 192.0.2.1\n' > /etc/resolv.conf
-          cargo test \
-            --locked \
-            --all-features \
-            --test backend_matrix \
-            matrix_openresolv_passthrough_is_rejected \
-            -- \
-            --exact \
-            --nocapture
-        env:
-          OSDNS_EXPECT_OPENRESOLV_PASSTHROUGH: "1"
-
-  classic-resolvconf:
-    name: Classic resolvconf rejection
-    needs: verify
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-
-    container: debian:trixie
-
-    steps:
-      - name: Install system dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            ca-certificates \
-            build-essential \
-            git \
-            curl
-          work=$(mktemp -d)
-          cd "$work"
-          apt-get download resolvconf
-          dpkg-deb -x resolvconf_*.deb extracted
-          install -m 0755 extracted/usr/sbin/resolvconf /usr/sbin/resolvconf
-          test -x /usr/sbin/resolvconf
-
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - uses: taiki-e/install-action@v2.87.7
-        with:
-          tool: rust@1.98.1
-          fallback: none
-
-      - name: Reject classic resolvconf
-        run: |
-          cargo test \
-            --locked \
-            --all-features \
-            --test backend_matrix \
-            matrix_classic_resolvconf_is_rejected \
-            -- \
-            --exact \
-            --nocapture
-        env:
-          OSDNS_EXPECT_CLASSIC_RESOLVCONF: "1"
+          shared-key: ci-Linux
+          cache-on-failure: true
+      - uses: taiki-e/install-action@nextest
+      - name: Run controlled DNS servers and native resolvers in disposable namespaces
+        run: bash tools/dns-lab/linux.sh

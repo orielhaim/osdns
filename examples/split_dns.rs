@@ -1,47 +1,30 @@
-//! Split DNS: route selected domains through our nameserver.
-//!
-//! Checks `Capabilities::split_dns` first and exits honestly on backends
-//! without split-DNS support. Requires elevated privileges like any mutation.
+//! Route an internal namespace without adding a search suffix.
+//! Supply a reachable server IP and a domain on a disposable host.
 
-use osdns::{DnsConfig, DnsManager, DnsScope, InterfaceSelector};
+use osdns::{DnsConfig, DnsManager};
 
-fn main() -> osdns::Result<()> {
-    let manager = DnsManager::builder()
-        .owner("io.example.split-dns")
-        .build()?;
-
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let (Some(server), Some(domain)) = (args.next(), args.next()) else {
+        println!("Usage  cargo run --example split_dns -- SERVER DOMAIN");
+        return Ok(());
+    };
+    let manager = DnsManager::builder().owner("io.example.split").build()?;
     let caps = manager.capabilities()?;
-    println!("backend: {}", caps.backend);
-
-    if !caps.split_dns {
-        println!("split DNS is not supported on this backend; exiting");
+    if !caps.routing_only.available() {
+        println!(
+            "{} cannot provide routing-only DNS here. {:?}",
+            caps.backend, caps.routing_only
+        );
         return Ok(());
     }
-    if !caps.per_interface_dns {
-        println!("per-interface DNS is not supported on this backend; exiting");
-        return Ok(());
-    }
-
-    let config = DnsConfig::builder(DnsScope::Interface(InterfaceSelector::Default))
-        .nameserver("100.64.0.53".parse().unwrap())
-        .routing_domain("corp.example")
-        .routing_domain("internal.example")
+    let policy = DnsConfig::builder(caps.default_scope())
+        .nameserver(server.parse()?)
+        .routing_domain(domain)
         .build()?;
-    manager.validate(&config)?;
-
-    match manager.apply(&config) {
-        Ok(lease) => {
-            println!("split DNS applied; resources: {:?}", lease.resources());
-            lease.restore()?;
-            println!("restored");
-        }
-        Err(osdns::Error::RequiresPrivilege(detail)) => {
-            println!("requires elevated privileges: {detail}");
-        }
-        Err(osdns::Error::Unsupported { backend, reason }) => {
-            println!("unsupported on {backend}: {reason}");
-        }
-        Err(error) => return Err(error),
-    }
+    manager.validate(&policy)?;
+    let lease = manager.apply(&policy)?;
+    println!("Split DNS status is {:?}", lease.status());
+    lease.restore()?;
     Ok(())
 }

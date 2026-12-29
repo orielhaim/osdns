@@ -4,7 +4,7 @@
 //! mutate DNS state are gated behind `OSDNS_ALLOW_SYSTEM_MUTATION=1` and must
 //! only run on disposable machines with administrator privileges.
 
-#![cfg(target_os = "macos")]
+#![cfg(all(target_os = "macos", feature = "macos"))]
 #![cfg(feature = "test-util")]
 
 mod common;
@@ -34,7 +34,7 @@ fn default_backend_is_system_configuration() {
     assert_eq!(caps.backend, BackendKind::MacosSystemConfiguration);
     assert!(caps.read);
     assert!(caps.per_interface_dns);
-    assert!(caps.split_dns);
+    assert!(caps.split_dns.available());
     assert!(caps.default_route);
     assert!(caps.watch);
 }
@@ -62,7 +62,7 @@ fn snapshot_of_primary_service_is_read_only() {
 }
 
 #[test]
-fn root_routing_domain_is_rejected_before_mutation() {
+fn root_routing_domain_is_a_native_catch_all() {
     let Some((manager, _state_dir)) = real_manager("macos-root") else {
         return;
     };
@@ -71,63 +71,45 @@ fn root_routing_domain_is_rejected_before_mutation() {
         .routing_domain(".")
         .build()
         .unwrap();
-    assert!(matches!(
-        manager.apply(&config).unwrap_err(),
-        osdns::Error::Unsupported { .. }
-    ));
+    manager.validate(&config).unwrap();
 }
 
 #[test]
-fn mutation_requires_explicit_opt_in() {
-    if std::env::var_os("OSDNS_ALLOW_SYSTEM_MUTATION").is_none() {
+fn synthetic_services_do_not_mutate_the_primary_service_or_create_resolver_files() {
+    if std::env::var("OSDNS_ALLOW_SYSTEM_MUTATION").as_deref() != Ok("1") {
         return;
     }
-    let Some((manager, _state_dir)) = real_manager("macos-mutate") else {
-        return;
-    };
-    let scope = DnsScope::Interface(InterfaceSelector::Default);
+    let (manager, state) = real_manager("macos-synthetic").unwrap();
+    let scope = DnsScope::Global;
+    let before = manager.snapshot(&scope).unwrap();
+    let suffix = format!("{}.osdns.test", uuid::Uuid::new_v4().simple());
+    let path = std::path::PathBuf::from("/etc/resolver").join(&suffix);
     let config = DnsConfig::builder(scope.clone())
         .nameserver(ip("127.0.0.1"))
-        .routing_domain("osdns.test")
+        .routing_domain(&suffix)
         .build()
         .unwrap();
-    let service_before = manager.snapshot(&scope).unwrap();
-
-    match manager.apply(&config) {
-        Ok(lease) => {
-            // Split-only configurations own just the scoped resolver
-            // resource; the service DNS state is left untouched (minimal
-            // ownership), so the service snapshot must not carry our
-            // nameserver.
-            assert_eq!(lease.resources().len(), 1, "one resolver file only");
-            assert!(
-                lease.resources()[0]
-                    .as_str()
-                    .starts_with("macos:resolver:osdns.test"),
-                "{:?}",
-                lease.resources()
-            );
-            let content = std::fs::read("/etc/resolver/osdns.test").unwrap();
-            let text = String::from_utf8_lossy(&content);
-            assert!(
-                text.contains("nameserver 127.0.0.1"),
-                "scoped resolver file: {text}"
-            );
-            let snapshot = manager.snapshot(&scope).unwrap();
-            assert_eq!(
-                snapshot.nameservers(),
-                service_before.nameservers(),
-                "the untouched service must keep its pre-lease nameservers"
-            );
-            lease.restore().unwrap();
-            assert!(
-                !std::path::Path::new("/etc/resolver/osdns.test").exists(),
-                "the scoped resolver file must be removed on restore"
-            );
-        }
-        Err(osdns::Error::RequiresPrivilege(_)) => {}
-        Err(error) => panic!("unexpected apply error: {error}"),
-    }
+    let lease = manager.apply(&config).unwrap();
+    let id = lease.resources()[0].clone();
+    assert!(id.as_str().starts_with("macos:service:"));
+    assert!(!path.exists());
+    assert!(!state.join("journal").exists());
+    let live = manager.snapshot(&scope).unwrap();
+    assert_eq!(before.nameservers(), live.nameservers());
+    assert!(!live.search_domains().iter().any(|d| d.as_str() == suffix));
+    let next = DnsConfig::builder(scope.clone())
+        .nameserver(ip("::1"))
+        .routing_domain(&suffix)
+        .build()
+        .unwrap();
+    lease.update(&next).unwrap();
+    assert_eq!(lease.resources(), [id]);
+    assert!(matches!(
+        lease.status(),
+        osdns::LeaseStatus::Installed(osdns::Verification::ResolverOrder)
+    ));
+    lease.restore().unwrap();
+    assert!(!path.exists());
 }
 
 #[test]
@@ -135,55 +117,7 @@ fn watchers_start_and_stop_cleanly() {
     let Some((manager, _state_dir)) = real_manager("macos-watch") else {
         return;
     };
-    let handle = manager.watch(std::sync::Arc::new(|_| {})).unwrap();
-    handle.stop();
-}
-
-#[test]
-fn resolver_file_watch_reports_external_changes() {
-    if std::env::var_os("OSDNS_ALLOW_SYSTEM_MUTATION").is_none() {
-        return;
+    for _ in 0..8 {
+        manager.watch(std::sync::Arc::new(|_| {})).unwrap().stop();
     }
-    let Some((manager, _state_dir)) = real_manager("macos-watch-resolver") else {
-        return;
-    };
-    use std::sync::{Arc as StdArc, Mutex as StdMutex};
-    let events: StdArc<StdMutex<Vec<String>>> = StdArc::new(StdMutex::new(Vec::new()));
-    let sink = events.clone();
-    let handle = manager
-        .watch(StdArc::new(move |event| match event {
-            osdns::DnsEvent::ResourceChanged { resource } => {
-                sink.lock().unwrap().push(format!("changed:{resource}"))
-            }
-            osdns::DnsEvent::ResourceRemoved { resource } => {
-                sink.lock().unwrap().push(format!("removed:{resource}"))
-            }
-            _ => {}
-        }))
-        .unwrap();
-
-    std::fs::create_dir_all("/etc/resolver").unwrap();
-    std::fs::write("/etc/resolver/watch-probe.test", b"nameserver 127.0.0.1\n").unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        if events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| e.contains("watch-probe.test"))
-        {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    handle.stop();
-    let _ = std::fs::remove_file("/etc/resolver/watch-probe.test");
-    assert!(
-        events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| e.contains("watch-probe.test")),
-        "external resolver file changes must be reported"
-    );
 }

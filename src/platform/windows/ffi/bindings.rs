@@ -9,9 +9,11 @@ windows_link::link!("iphlpapi.dll" "system" fn GetInterfaceDnsSettings(interface
 windows_link::link!("iphlpapi.dll" "system" fn GetIpForwardTable2(family : ADDRESS_FAMILY, table : *mut PMIB_IPFORWARD_TABLE2) -> NTSTATUS);
 windows_link::link!("iphlpapi.dll" "system" fn GetIpInterfaceEntry(row : PMIB_IPINTERFACE_ROW) -> NTSTATUS);
 windows_link::link!("iphlpapi.dll" "system" fn NotifyIpInterfaceChange(family : ADDRESS_FAMILY, callback : PIPINTERFACE_CHANGE_CALLBACK, callercontext : PVOID, initialnotification : BOOLEAN, notificationhandle : *mut HANDLE) -> NTSTATUS);
+windows_link::link!("iphlpapi.dll" "system" fn NotifyRouteChange2(addressfamily : ADDRESS_FAMILY, callback : PIPFORWARD_CHANGE_CALLBACK, callercontext : PVOID, initialnotification : BOOLEAN, notificationhandle : *mut HANDLE) -> NTSTATUS);
 windows_link::link!("advapi32.dll" "system" fn RegCreateKeyExW(hkey : HKEY, lpsubkey : PCWSTR, reserved : DWORD, lpclass : PCWSTR, dwoptions : DWORD, samdesired : REGSAM, lpsecurityattributes : LPSECURITY_ATTRIBUTES, phkresult : PHKEY, lpdwdisposition : LPDWORD) -> LSTATUS);
 windows_link::link!("advapi32.dll" "system" fn RegEnumKeyExW(hkey : HKEY, dwindex : DWORD, lpname : PWSTR, lpcchname : LPDWORD, lpreserved : LPDWORD, lpclass : PWSTR, lpcchclass : LPDWORD, lpftlastwritetime : PFILETIME) -> LSTATUS);
 windows_link::link!("advapi32.dll" "system" fn RegNotifyChangeKeyValue(hkey : HKEY, bwatchsubtree : BOOL, dwnotifyfilter : DWORD, hevent : HANDLE, fasynchronous : BOOL) -> LSTATUS);
+windows_link::link!("advapi32.dll" "system" fn RegQueryInfoKeyW(hkey : HKEY, lpclass : PWSTR, lpcchclass : LPDWORD, lpreserved : LPDWORD, lpcsubkeys : LPDWORD, lpcbmaxsubkeylen : LPDWORD, lpcbmaxclasslen : LPDWORD, lpcvalues : LPDWORD, lpcbmaxvaluenamelen : LPDWORD, lpcbmaxvaluelen : LPDWORD, lpcbsecuritydescriptor : LPDWORD, lpftlastwritetime : PFILETIME) -> LSTATUS);
 windows_link::link!("shell32.dll" "system" fn SHGetKnownFolderPath(rfid : *const KNOWNFOLDERID, dwflags : DWORD, htoken : HANDLE, ppszpath : *mut PWSTR) -> HRESULT);
 windows_link::link!("kernel32.dll" "system" fn SetEvent(hevent : HANDLE) -> BOOL);
 windows_link::link!("iphlpapi.dll" "system" fn SetInterfaceDnsSettings(interface : GUID, settings : *const DNS_INTERFACE_SETTINGS) -> NTSTATUS);
@@ -597,6 +599,13 @@ pub type PCHAR = *mut i8;
 pub type PCWSTR = *const u16;
 pub type PFILETIME = *mut FILETIME;
 pub type PHKEY = *mut *mut HKEY__;
+pub type PIPFORWARD_CHANGE_CALLBACK = Option<
+    unsafe extern "system" fn(
+        callercontext: PVOID,
+        row: PMIB_IPFORWARD_ROW2,
+        notificationtype: MIB_NOTIFICATION_TYPE,
+    ),
+>;
 pub type PIPINTERFACE_CHANGE_CALLBACK = Option<
     unsafe extern "system" fn(
         callercontext: PVOID,
@@ -613,6 +622,7 @@ pub type PIP_ADAPTER_MULTICAST_ADDRESS_XP = *mut IP_ADAPTER_MULTICAST_ADDRESS_XP
 pub type PIP_ADAPTER_PREFIX_XP = *mut IP_ADAPTER_PREFIX_XP;
 pub type PIP_ADAPTER_UNICAST_ADDRESS_LH = *mut IP_ADAPTER_UNICAST_ADDRESS_LH;
 pub type PIP_ADAPTER_WINS_SERVER_ADDRESS_LH = *mut IP_ADAPTER_WINS_SERVER_ADDRESS_LH;
+pub type PMIB_IPFORWARD_ROW2 = *mut MIB_IPFORWARD_ROW2;
 pub type PMIB_IPFORWARD_TABLE2 = *mut MIB_IPFORWARD_TABLE2;
 pub type PMIB_IPINTERFACE_ROW = *mut MIB_IPINTERFACE_ROW;
 pub type PULONG = *mut u32;

@@ -1,38 +1,17 @@
-//! Windows backend: per-interface DNS via the native IP Helper API
-//! (`GetInterfaceDnsSettings`/`SetInterfaceDnsSettings`) and split DNS via
-//! the Name Resolution Policy Table.
+//! Windows IP Helper and the Name Resolution Policy Table.
 //!
-//! Interfaces are identified internally by GUID
-//! (`windows:interface:<guid>`); names and indexes are convenience selectors
-//! only. IPv4 and IPv6 are configured as two explicit stacks, mirroring the
-//! `DNS_SETTING_IPV6` flag of the native API.
-//!
-//! NRPT rules are transactionally owned resources in their own right: every
-//! rule chunk produced from a plan resolves to a separate
-//! `windows:nrpt:<key>` resource with its own lock, journal record, capture,
-//! and compare-before-restore decision. Rule keys are derived
-//! deterministically from the owner and namespace set, every osdns rule is
-//! marked with its owner, and no rule that is not marked as ours is ever
-//! read, written, or deleted. Two leases on different adapters therefore
-//! cannot interfere: each owns exactly the rules its own plan produced.
-//! Rules written by Group Policy live in a separate registry tree that osdns
-//! never touches; on policy-managed machines local rules may therefore be
-//! overridden by policy.
-//!
-//! # WSL limitation
-//!
-//! Windows NRPT semantics do not imply equivalent split-DNS behavior for
-//! WSL2: WSL2 resolves through its own NAT path via the host's HNS
-//! configuration and does not consult NRPT rules of Windows adapters. A
-//! lease that routes domains via NRPT must not be assumed to cover WSL2
-//! distributions; configure WSL separately if needed.
+//! Each adapter field and address family has an independent lock and before
+//! image. A private NRPT namespace requires no default server change. A search
+//! list can therefore be added to a split policy without replacing either
+//! stack's ordinary servers. Group Policy and applications bypassing the
+//! system resolver may select different DNS paths. WSL has its own DNS path.
 
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use crate::capability::{BackendKind, Capabilities};
+use crate::capability::{BackendKind, Capabilities, OwnershipIdentity};
 use crate::config::{DnsConfig, DnsScope};
 use crate::error::{Error, Result};
 use crate::interface::InterfaceInfo;
@@ -42,7 +21,9 @@ use crate::platform::windows::interface::{
     adapter_for_selector, get_dns_settings, get_ipv6_dns_settings, list_adapters,
     parse_address_list, set_dns_settings,
 };
-use crate::platform::{Backend, PlatformSnapshot, ResourceIdentity, ResourceStatus, SnapshotData};
+use crate::platform::{
+    Backend, MutationAttempt, PlatformSnapshot, ResourceIdentity, ResourceStatus, SnapshotData,
+};
 use crate::watch::{WatchCallback, WatchHandle};
 
 pub(crate) mod cache;
@@ -58,34 +39,115 @@ pub(crate) struct WindowsBackend {
     caps: Capabilities,
 }
 
-#[derive(Clone)]
-enum ResourceKind {
-    Interface(uuid::Uuid),
-    Nrpt { key: String },
+const KIND: BackendKind = BackendKind::WindowsIpHelper;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Field {
+    Servers,
+    Search,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct InterfaceState {
-    pub(crate) ipv4_nameservers: Option<Vec<IpAddr>>,
-    pub(crate) ipv4_search: Option<Vec<DnsSuffix>>,
-    pub(crate) ipv6_nameservers: Option<Vec<IpAddr>>,
-    pub(crate) ipv6_search: Option<Vec<DnsSuffix>>,
+#[derive(Clone, Copy, Debug)]
+struct AdapterField {
+    id: uuid::Uuid,
+    ipv6: bool,
+    field: Field,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct InterfaceSnapshot {
-    pub(crate) interface: InterfaceState,
+impl AdapterField {
+    fn resource(self) -> ResourceId {
+        let stack = if self.ipv6 { "ipv6" } else { "ipv4" };
+        let field = match self.field {
+            Field::Servers => "servers",
+            Field::Search => "search",
+        };
+        ResourceId::new(format!("windows:interface:{}:{stack}:{field}", self.id))
+            .expect("canonical GUID")
+    }
+
+    fn for_adapter(id: uuid::Uuid) -> impl Iterator<Item = Self> {
+        [Field::Servers, Field::Search]
+            .into_iter()
+            .flat_map(move |field| {
+                [false, true]
+                    .into_iter()
+                    .map(move |ipv6| Self { id, ipv6, field })
+            })
+    }
+
+    fn managed(self, plan: &NormalizedConfig) -> bool {
+        match self.field {
+            Field::Servers => !plan.is_split_only(),
+            Field::Search => !plan.search_domains.is_empty(),
+        }
+    }
+
+    fn read(self) -> Result<String> {
+        let settings = if self.ipv6 {
+            get_ipv6_dns_settings(self.id)?
+        } else {
+            get_dns_settings(self.id)?
+        };
+        Ok(match self.field {
+            Field::Servers => settings.nameserver,
+            Field::Search => settings.searchlist,
+        }
+        .unwrap_or_default())
+    }
+
+    fn desired(self, plan: &NormalizedConfig) -> String {
+        match self.field {
+            Field::Servers => join_addresses(
+                &plan
+                    .nameservers
+                    .iter()
+                    .copied()
+                    .filter(|ip| ip.is_ipv6() == self.ipv6)
+                    .collect::<Vec<_>>(),
+                ',',
+            ),
+            Field::Search => join_suffixes(&plan.search_domains),
+        }
+    }
+
+    fn write(self, value: &str) -> Result<()> {
+        let (servers, search) = match self.field {
+            Field::Servers => (Some(value), None),
+            Field::Search => (None, Some(value)),
+        };
+        set_dns_settings(self.id, self.ipv6, servers, search)
+    }
+
+    fn matches(self, value: &str, plan: &NormalizedConfig) -> bool {
+        if !self.managed(plan) {
+            return false;
+        }
+        match self.field {
+            Field::Servers => parse_address_list(value).is_ok_and(|servers| {
+                servers.iter().eq(plan
+                    .nameservers
+                    .iter()
+                    .filter(|ip| ip.is_ipv6() == self.ipv6))
+            }),
+            Field::Search => {
+                parse_suffix_list(value).is_ok_and(|search| search == plan.search_domains)
+            }
+        }
+    }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct NrptSnapshot {
-    pub(crate) rule: Option<nrpt::NrptRule>,
+enum ResourceKind<'a> {
+    Adapter(AdapterField),
+    Nrpt(&'a str),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum WindowsSnapshot {
-    Interface(InterfaceSnapshot),
-    Nrpt(NrptSnapshot),
+    // Store the native text for lossless restoration, including formats the
+    // public DNS intent cannot represent.
+    Adapter(String),
+    Nrpt(Option<nrpt::ObservedRule>),
 }
 
 impl WindowsBackend {
@@ -104,143 +166,194 @@ impl WindowsBackend {
         }
     }
 
-    fn parse_resource(resource: &ResourceId) -> Result<ResourceKind> {
+    fn parse_resource(resource: &ResourceId) -> Result<ResourceKind<'_>> {
+        let invalid = || Error::JournalCorrupt(format!("invalid Windows resource {resource}"));
         if let Some(text) = resource.as_str().strip_prefix("windows:interface:") {
-            return Ok(ResourceKind::Interface(interface::parse_uuid(text)?));
+            let (id, rest) = text.split_once(':').ok_or_else(invalid)?;
+            let (stack, field) = rest.split_once(':').ok_or_else(invalid)?;
+            let target = AdapterField {
+                id: interface::parse_uuid(id)?,
+                ipv6: match stack {
+                    "ipv4" => false,
+                    "ipv6" => true,
+                    _ => return Err(invalid()),
+                },
+                field: match field {
+                    "servers" => Field::Servers,
+                    "search" => Field::Search,
+                    _ => return Err(invalid()),
+                },
+            };
+            if target.resource() == *resource {
+                return Ok(ResourceKind::Adapter(target));
+            }
         }
-        if let Some(key) = resource.as_str().strip_prefix("windows:nrpt:") {
-            let uuid = interface::parse_uuid(key)?;
-            if uuid
+        if let Some(key) = resource.as_str().strip_prefix("windows:nrpt:")
+            && interface::parse_uuid(key)?
                 .hyphenated()
                 .encode_lower(&mut uuid::Uuid::encode_buffer())
-                != key
-            {
-                return Err(Error::JournalCorrupt(
-                    "noncanonical NRPT resource key".to_string(),
-                ));
-            }
-            return Ok(ResourceKind::Nrpt {
-                key: key.to_string(),
-            });
+                == key
+        {
+            return Ok(ResourceKind::Nrpt(key));
         }
-        Err(Error::invalid_config(format_args!(
-            "resource {resource} is not a Windows DNS resource"
-        )))
+        Err(invalid())
     }
 
     fn nrpt_resource(rule: &nrpt::NrptRule) -> ResourceId {
         ResourceId::new(format!("windows:nrpt:{}", rule.key)).expect("valid NRPT resource")
     }
 
-    fn read_interface_state(&self, id: uuid::Uuid) -> Result<InterfaceState> {
-        let raw = get_dns_settings(id)?;
-        let raw6 = get_ipv6_dns_settings(id)?;
-        let nameservers = raw.nameserver.map(|s| parse_address_list(&s));
-        let searchlist = raw.searchlist.map(|s| parse_suffix_list(&s));
-        Ok(InterfaceState {
-            ipv4_nameservers: nameservers
-                .as_ref()
-                .map(|list| list.iter().filter(|ip| ip.is_ipv4()).cloned().collect()),
-            ipv6_nameservers: raw6.nameserver.map(|s| parse_address_list(&s)),
-            ipv4_search: searchlist,
-            ipv6_search: raw6.searchlist.map(|s| parse_suffix_list(&s)),
-        })
-    }
-
-    /// Applies both stacks in sequence. When the second call fails the
-    /// first stack may already be mutated. Without backend-issued ownership
-    /// proof the engine retains the journal rather than guessing rollback ownership.
-    fn interface_present(id: uuid::Uuid) -> Result<bool> {
-        Ok(list_adapters()?.iter().any(|adapter| adapter.id == id))
-    }
-
-    fn gone_interface(resource: &ResourceId) -> Error {
-        Error::ResourceGone {
-            backend: BackendKind::WindowsIpHelper,
-            resource: resource.clone(),
-            message: "the adapter is absent from GetAdaptersAddresses".to_string(),
-        }
-    }
-
-    fn apply_interface(&self, id: uuid::Uuid, state: &InterfaceState) -> Result<()> {
-        for (ipv6_stack, nameservers, search) in [
-            (false, &state.ipv4_nameservers, &state.ipv4_search),
-            (true, &state.ipv6_nameservers, &state.ipv6_search),
-        ] {
-            let nameserver = nameservers.as_ref().map(|list| join_addresses(list, ','));
-            let searchlist = search.as_ref().map(|list| join_suffixes(list));
-            set_dns_settings(id, ipv6_stack, nameserver.as_deref(), searchlist.as_deref())?;
-        }
-        Ok(())
-    }
-
-    fn restore_interface(&self, id: uuid::Uuid, before: &InterfaceState) -> Result<()> {
-        for (ipv6_stack, nameservers, search) in [
-            (false, &before.ipv4_nameservers, &before.ipv4_search),
-            (true, &before.ipv6_nameservers, &before.ipv6_search),
-        ] {
-            let nameserver = Some(join_addresses(nameservers.as_deref().unwrap_or(&[]), ','));
-            let searchlist = Some(join_suffixes(search.as_deref().unwrap_or(&[])));
-            set_dns_settings(id, ipv6_stack, nameserver.as_deref(), searchlist.as_deref())?;
-        }
-        Ok(())
-    }
-
-    fn to_platform(
-        &self,
-        resource: &ResourceId,
-        snapshot: &WindowsSnapshot,
-    ) -> Result<PlatformSnapshot> {
-        Ok(PlatformSnapshot::new(
-            BackendKind::WindowsIpHelper,
-            resource.clone(),
-            SnapshotData::WindowsIpHelper(snapshot.clone()),
-        ))
-    }
-
-    fn parse_snapshot<'a>(&self, snapshot: &'a PlatformSnapshot) -> Result<&'a WindowsSnapshot> {
-        Self::validate_snapshot(snapshot, &self.owner)?;
-        #[cfg(not(feature = "test-util"))]
-        {
-            let SnapshotData::WindowsIpHelper(data) = &snapshot.data;
-            Ok(data)
-        }
-        #[cfg(feature = "test-util")]
-        match &snapshot.data {
-            SnapshotData::WindowsIpHelper(data) => Ok(data),
-            _ => Err(Error::JournalCorrupt(
-                "Windows snapshot has the wrong backend data".to_string(),
-            )),
-        }
-    }
-
-    pub(crate) fn validate_snapshot(snapshot: &PlatformSnapshot, owner: &str) -> Result<()> {
-        #[cfg(not(feature = "test-util"))]
-        let SnapshotData::WindowsIpHelper(data) = &snapshot.data;
-        #[cfg(feature = "test-util")]
-        let SnapshotData::WindowsIpHelper(data) = &snapshot.data else {
-            return Err(Error::JournalCorrupt(
-                "Windows snapshot has the wrong backend data".to_string(),
+    fn adapter(scope: &DnsScope) -> Result<uuid::Uuid> {
+        let DnsScope::Interface(selector) = scope else {
+            return Err(Error::unsupported(
+                KIND,
+                "Windows adapter DNS requires an interface selector",
             ));
         };
-        match (Self::parse_resource(&snapshot.resource)?, data) {
-            (ResourceKind::Interface(_), WindowsSnapshot::Interface(_)) => Ok(()),
-            (ResourceKind::Nrpt { key }, WindowsSnapshot::Nrpt(snapshot)) => {
-                if let Some(rule) = &snapshot.rule {
-                    nrpt::validate_rule(rule, owner)?;
-                    if rule.key != key {
-                        return Err(Error::JournalCorrupt(
-                            "NRPT snapshot key differs from its record".to_string(),
-                        ));
-                    }
-                }
-                Ok(())
-            }
+        Ok(adapter_for_selector(selector)?.id)
+    }
+
+    fn targets(&self, id: uuid::Uuid, plan: &NormalizedConfig) -> Vec<ResourceId> {
+        AdapterField::for_adapter(id)
+            .filter(|target| target.managed(plan))
+            .map(AdapterField::resource)
+            .chain(
+                nrpt::rules_from_plan(plan, &self.owner)
+                    .iter()
+                    .map(Self::nrpt_resource),
+            )
+            .collect()
+    }
+
+    fn to_platform(resource: &ResourceId, snapshot: WindowsSnapshot) -> PlatformSnapshot {
+        PlatformSnapshot::new(
+            KIND,
+            resource.clone(),
+            SnapshotData::WindowsIpHelper(snapshot),
+        )
+    }
+
+    fn data(snapshot: &PlatformSnapshot) -> Result<&WindowsSnapshot> {
+        match &snapshot.data {
+            SnapshotData::WindowsIpHelper(data) if snapshot.backend == KIND => Ok(data),
             _ => Err(Error::JournalCorrupt(
-                "Windows snapshot kind differs from its resource".to_string(),
+                "invalid Windows snapshot type".into(),
             )),
         }
     }
+
+    pub(crate) fn validate_snapshot(
+        snapshot: &PlatformSnapshot,
+        owner: &str,
+        before: bool,
+    ) -> Result<()> {
+        match (
+            Self::parse_resource(&snapshot.resource)?,
+            Self::data(snapshot)?,
+        ) {
+            (ResourceKind::Adapter(_), WindowsSnapshot::Adapter(raw)) if !raw.contains('\0') => {
+                Ok(())
+            }
+            (ResourceKind::Nrpt(_), WindowsSnapshot::Nrpt(None)) => Ok(()),
+            (ResourceKind::Nrpt(key), WindowsSnapshot::Nrpt(Some(entry)))
+                if !before && entry.written != 0 && entry.rule.key == key =>
+            {
+                nrpt::validate_rule(&entry.rule, owner)
+            }
+            _ => Err(Error::JournalCorrupt(
+                "Windows snapshot does not match the claimed resource".into(),
+            )),
+        }
+    }
+
+    fn change(
+        &self,
+        identity: &ResourceIdentity,
+        expected: &PlatformSnapshot,
+        target: Change<'_>,
+    ) -> MutationAttempt {
+        let resource = &identity.resource;
+        let perform = || {
+            if expected.resource != *resource
+                || self.resource_status(identity)? != ResourceStatus::Same
+            {
+                return Err(Error::ResourceIdentity {
+                    backend: KIND,
+                    resource: resource.clone(),
+                    message: "Windows target changed before mutation".into(),
+                });
+            }
+            let previous = Self::data(expected)?;
+            let kind = Self::parse_resource(resource)?;
+            match (kind, previous) {
+                (ResourceKind::Adapter(slot), WindowsSnapshot::Adapter(before)) => {
+                    let value = match target {
+                        Change::Apply(plan) if slot.managed(plan) => slot.desired(plan),
+                        Change::Restore(WindowsSnapshot::Adapter(value)) => value.clone(),
+                        _ => {
+                            return Err(Error::JournalCorrupt(
+                                "invalid adapter field target".into(),
+                            ));
+                        }
+                    };
+                    if slot.read()? != *before {
+                        return Err(Error::ExternalModification {
+                            resource: resource.clone(),
+                            detail: "adapter field changed before mutation".into(),
+                        });
+                    }
+                    slot.write(&value)?;
+                    Ok(None)
+                }
+                (ResourceKind::Nrpt(key), WindowsSnapshot::Nrpt(before)) => {
+                    let desired = match target {
+                        Change::Apply(plan) => Some(
+                            nrpt::rules_from_plan(plan, &self.owner)
+                                .into_iter()
+                                .find(|rule| rule.key == key)
+                                .ok_or_else(|| Error::invalid_config("missing NRPT rule"))?,
+                        ),
+                        Change::Restore(WindowsSnapshot::Nrpt(target)) => {
+                            target.as_ref().map(|entry| entry.rule.clone())
+                        }
+                        _ => return Err(Error::JournalCorrupt("invalid NRPT target".into())),
+                    };
+                    let after = nrpt::change(
+                        key,
+                        &self.owner,
+                        resource,
+                        before.as_ref(),
+                        desired.as_ref(),
+                    )?;
+                    Ok(Some(Self::to_platform(
+                        resource,
+                        WindowsSnapshot::Nrpt(after),
+                    )))
+                }
+                _ => Err(Error::JournalCorrupt(
+                    "inconsistent Windows resource and snapshot".into(),
+                )),
+            }
+        };
+        match perform() {
+            Ok(produced) => MutationAttempt::Performed { produced },
+            Err(
+                error @ (Error::ExternalModification { .. }
+                | Error::ResourceIdentity { .. }
+                | Error::Conflict { .. }
+                | Error::JournalCorrupt(_)),
+            ) => MutationAttempt::Rejected { error },
+            Err(error) => MutationAttempt::Indeterminate {
+                error,
+                produced: None,
+            },
+        }
+    }
+}
+
+enum Change<'a> {
+    Apply(&'a NormalizedConfig),
+    Restore(&'a WindowsSnapshot),
 }
 
 fn join_addresses(list: &[IpAddr], separator: char) -> String {
@@ -265,52 +378,12 @@ fn join_suffixes(list: &[DnsSuffix]) -> String {
     text
 }
 
-fn parse_suffix_list(text: &str) -> Vec<DnsSuffix> {
+fn parse_suffix_list(text: &str) -> Result<Vec<DnsSuffix>> {
     text.split([',', ' ', ';'])
-        .map(|entry| entry.trim())
-        .filter(|entry| !entry.is_empty())
-        .filter_map(|entry| DnsSuffix::parse(entry).ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(DnsSuffix::parse)
         .collect()
-}
-
-impl InterfaceState {
-    fn equivalent(&self, other: &Self) -> bool {
-        fn values<T>(list: &Option<Vec<T>>) -> &[T] {
-            list.as_deref().unwrap_or_default()
-        }
-
-        values(&self.ipv4_nameservers) == values(&other.ipv4_nameservers)
-            && values(&self.ipv6_nameservers) == values(&other.ipv6_nameservers)
-            && values(&self.ipv4_search) == values(&other.ipv4_search)
-            && values(&self.ipv6_search) == values(&other.ipv6_search)
-    }
-}
-
-fn expected_interface_state(plan: &NormalizedConfig) -> InterfaceState {
-    let v4: Vec<IpAddr> = plan
-        .nameservers
-        .iter()
-        .filter(|ip| ip.is_ipv4())
-        .cloned()
-        .collect();
-    let v6: Vec<IpAddr> = plan
-        .nameservers
-        .iter()
-        .filter(|ip| ip.is_ipv6())
-        .cloned()
-        .collect();
-    let search: Vec<DnsSuffix> = plan
-        .search_domains
-        .iter()
-        .filter(|suffix| !suffix.is_root())
-        .cloned()
-        .collect();
-    InterfaceState {
-        ipv4_nameservers: Some(v4),
-        ipv4_search: Some(search.clone()),
-        ipv6_nameservers: Some(v6),
-        ipv6_search: Some(search),
-    }
 }
 
 impl Backend for WindowsBackend {
@@ -322,28 +395,76 @@ impl Backend for WindowsBackend {
         self.caps.clone()
     }
 
-    fn resolve_resources(
-        &self,
-        scope: &DnsScope,
-        plan: &NormalizedConfig,
-    ) -> Result<Vec<ResourceId>> {
-        match scope {
-            DnsScope::Global => Err(Error::unsupported(
-                BackendKind::WindowsIpHelper,
-                "Windows has no global DNS API; DNS is per-interface",
-            )),
-            DnsScope::Interface(selector) => {
-                let adapter = adapter_for_selector(selector)?;
-                let mut resources = vec![ResourceId::new(format!(
-                    "windows:interface:{}",
-                    adapter.id
-                ))?];
-                for rule in nrpt::rules_from_plan(plan, &self.owner) {
-                    resources.push(Self::nrpt_resource(&rule));
+    fn plan(&self, intent: &DnsConfig, _: uuid::Uuid) -> Result<crate::platform::Plan> {
+        let id = Self::adapter(intent.scope())?;
+        let pinned = matches!(
+            intent.scope(),
+            DnsScope::Interface(crate::InterfaceSelector::Index(_))
+        );
+        Ok(crate::platform::Plan::Persistent {
+            resources: self.targets(id, &intent.policy),
+            pinned_guid: pinned.then_some(id),
+        })
+    }
+
+    fn snapshot(&self, scope: &DnsScope) -> Result<DnsConfig> {
+        let id = Self::adapter(scope)?;
+        let mut servers = Vec::new();
+        let mut search = Vec::new();
+        for settings in [get_dns_settings(id)?, get_ipv6_dns_settings(id)?] {
+            for ip in parse_address_list(settings.nameserver.as_deref().unwrap_or_default())? {
+                if !servers.contains(&ip) {
+                    servers.push(ip);
                 }
-                Ok(resources)
+            }
+            for domain in parse_suffix_list(settings.searchlist.as_deref().unwrap_or_default())? {
+                if !search.contains(&domain) {
+                    search.push(domain);
+                }
             }
         }
+        Ok(DnsConfig::from_parts(
+            scope.clone(),
+            servers,
+            search,
+            Vec::new(),
+            None,
+        ))
+    }
+
+    fn validate_plan(&self, intent: &DnsConfig, _: &Capabilities) -> Result<()> {
+        let plan = &intent.policy;
+        if plan.default_route == Some(false) && !plan.is_split_only() {
+            return Err(Error::unsupported(
+                self.kind(),
+                "excluding the default requires an NRPT namespace",
+            ));
+        }
+        Ok(())
+    }
+
+    fn ownership(&self, resource: &ResourceId) -> crate::Ownership {
+        if matches!(Self::parse_resource(resource), Ok(ResourceKind::Nrpt(_))) {
+            crate::Ownership::Overlay
+        } else {
+            crate::Ownership::Shared
+        }
+    }
+
+    fn check_vacant(&self, before: &PlatformSnapshot) -> Result<()> {
+        if matches!(Self::data(before)?, WindowsSnapshot::Nrpt(Some(_))) {
+            return Err(Error::Conflict {
+                resource: before.resource.clone(),
+                reason: crate::ConflictReason::ResourceOccupied {
+                    detail: "pre-existing NRPT record".into(),
+                },
+            });
+        }
+        Ok(())
+    }
+
+    fn may_rebase(&self, current: &PlatformSnapshot) -> bool {
+        !matches!(Self::data(current), Ok(WindowsSnapshot::Nrpt(Some(_))))
     }
 
     fn list_interfaces(&self) -> Result<Vec<InterfaceInfo>> {
@@ -366,173 +487,97 @@ impl Backend for WindowsBackend {
             ));
         }
         match Self::parse_resource(&identity.resource)? {
-            ResourceKind::Interface(guid) => {
-                if Self::interface_present(guid)? {
-                    Ok(ResourceStatus::Same)
-                } else {
-                    Ok(ResourceStatus::Gone)
-                }
-            }
-            ResourceKind::Nrpt { .. } => Ok(ResourceStatus::Same),
+            ResourceKind::Adapter(slot) => interface::status(slot.id),
+            ResourceKind::Nrpt(_) => Ok(ResourceStatus::Same),
         }
     }
 
     fn capture(&self, resource: &ResourceId) -> Result<PlatformSnapshot> {
-        match Self::parse_resource(resource)? {
-            ResourceKind::Interface(guid) => {
-                if !Self::interface_present(guid)? {
-                    return Err(Self::gone_interface(resource));
+        let data = match Self::parse_resource(resource)? {
+            ResourceKind::Adapter(slot) => match interface::status(slot.id)? {
+                ResourceStatus::Same => WindowsSnapshot::Adapter(slot.read()?),
+                ResourceStatus::Ambiguous => {
+                    return Err(Error::ResourceIdentity {
+                        backend: KIND,
+                        resource: resource.clone(),
+                        message: "adapter is unavailable but its settings persist".into(),
+                    });
                 }
-                let snapshot = WindowsSnapshot::Interface(InterfaceSnapshot {
-                    interface: self.read_interface_state(guid)?,
-                });
-                self.to_platform(resource, &snapshot)
-            }
-            ResourceKind::Nrpt { key } => {
-                let rule = nrpt::read_owned_rule_by_key(&key, &self.owner, resource)?;
-                let snapshot = WindowsSnapshot::Nrpt(NrptSnapshot { rule });
-                self.to_platform(resource, &snapshot)
-            }
-        }
-    }
-
-    fn apply(&self, resource: &ResourceId, plan: &NormalizedConfig) -> Result<()> {
-        match Self::parse_resource(resource)? {
-            ResourceKind::Interface(guid) => {
-                self.apply_interface(guid, &expected_interface_state(plan))?;
-            }
-            ResourceKind::Nrpt { key } => {
-                let expected = nrpt::rules_from_plan(plan, &self.owner);
-                let Some(rule) = expected.iter().find(|rule| rule.key == key) else {
-                    return Err(Error::invalid_config(format_args!(
-                        "resource {resource} is not part of the desired configuration"
-                    )));
-                };
-                nrpt::write_rule(rule, &self.owner, resource)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn restore(&self, resource: &ResourceId, snapshot: &PlatformSnapshot) -> Result<()> {
-        if resource != &snapshot.resource {
-            return Err(Error::JournalCorrupt(
-                "restore snapshot names a different resource".to_string(),
-            ));
-        }
-        match (
-            Self::parse_resource(resource)?,
-            self.parse_snapshot(snapshot)?,
-        ) {
-            (ResourceKind::Interface(guid), WindowsSnapshot::Interface(before)) => {
-                self.restore_interface(guid, &before.interface)?;
-            }
-            (ResourceKind::Nrpt { key }, WindowsSnapshot::Nrpt(before)) => match &before.rule {
-                Some(rule) => nrpt::write_rule(rule, &self.owner, resource)?,
-                None => nrpt::delete_rule(&key, &self.owner, resource)?,
+                ResourceStatus::Gone | ResourceStatus::Replaced => {
+                    return Err(Error::ResourceGone {
+                        backend: KIND,
+                        resource: resource.clone(),
+                        message: "adapter GUID no longer exists".into(),
+                    });
+                }
             },
-            _ => {
-                return Err(Error::platform(
-                    BackendKind::WindowsIpHelper,
-                    "snapshot does not match the resource kind",
-                ));
+            ResourceKind::Nrpt(key) => {
+                WindowsSnapshot::Nrpt(nrpt::read(key, &self.owner, resource)?)
             }
+        };
+        Ok(Self::to_platform(resource, data))
+    }
+
+    fn apply_bound(
+        &self,
+        identity: &ResourceIdentity,
+        expected: &PlatformSnapshot,
+        plan: &NormalizedConfig,
+    ) -> MutationAttempt {
+        self.change(identity, expected, Change::Apply(plan))
+    }
+
+    fn restore_bound(
+        &self,
+        identity: &ResourceIdentity,
+        expected: &PlatformSnapshot,
+        target: &PlatformSnapshot,
+    ) -> MutationAttempt {
+        match Self::data(target) {
+            Ok(data) if target.resource == identity.resource => {
+                self.change(identity, expected, Change::Restore(data))
+            }
+            _ => MutationAttempt::Rejected {
+                error: Error::JournalCorrupt("invalid Windows rollback target".into()),
+            },
         }
-        Ok(())
+    }
+
+    fn ownership_identity(&self, resource: &ResourceId) -> OwnershipIdentity {
+        if self.ownership(resource) == crate::Ownership::Overlay {
+            OwnershipIdentity::Durable
+        } else {
+            OwnershipIdentity::BestEffort
+        }
+    }
+
+    fn proves_current(&self, proof: &PlatformSnapshot, current: &PlatformSnapshot) -> bool {
+        proof == current
     }
 
     fn equivalent(&self, a: &PlatformSnapshot, b: &PlatformSnapshot) -> bool {
-        match (self.parse_snapshot(a), self.parse_snapshot(b)) {
-            (Ok(WindowsSnapshot::Interface(x)), Ok(WindowsSnapshot::Interface(y))) => {
-                x.interface.equivalent(&y.interface)
-            }
-            (Ok(WindowsSnapshot::Nrpt(x)), Ok(WindowsSnapshot::Nrpt(y))) => x == y,
-            _ => false,
-        }
-    }
-
-    fn matches_desired(&self, snapshot: &PlatformSnapshot, plan: &NormalizedConfig) -> bool {
-        let Ok(current) = self.parse_snapshot(snapshot) else {
+        if a.resource != b.resource {
             return false;
-        };
-        match Self::parse_resource(&snapshot.resource) {
-            Ok(ResourceKind::Interface(_)) => {
-                let WindowsSnapshot::Interface(current) = current else {
-                    return false;
-                };
-                current
-                    .interface
-                    .equivalent(&expected_interface_state(plan))
+        }
+        match (Self::data(a), Self::data(b)) {
+            (Ok(WindowsSnapshot::Nrpt(Some(x))), Ok(WindowsSnapshot::Nrpt(Some(y)))) => {
+                x.rule == y.rule
             }
-            Ok(ResourceKind::Nrpt { key }) => {
-                let WindowsSnapshot::Nrpt(current) = current else {
-                    return false;
-                };
-                let expected = nrpt::rules_from_plan(plan, &self.owner);
-                let Some(expected_rule) = expected.iter().find(|rule| rule.key == key) else {
-                    return false;
-                };
-                current
-                    .rule
-                    .as_ref()
-                    .is_some_and(|rule| rule == expected_rule)
-            }
-            Err(_) => false,
+            _ => a == b,
         }
     }
 
-    fn public_state(&self, snapshot: &PlatformSnapshot, scope: &DnsScope) -> Result<DnsConfig> {
-        match self.parse_snapshot(snapshot)? {
-            WindowsSnapshot::Interface(state) => {
-                let mut nameservers = state.interface.ipv4_nameservers.clone().unwrap_or_default();
-                nameservers.extend(
-                    state
-                        .interface
-                        .ipv6_nameservers
-                        .as_deref()
-                        .unwrap_or_default(),
-                );
-                let mut search = state.interface.ipv4_search.clone().unwrap_or_default();
-                for suffix in state.interface.ipv6_search.as_deref().unwrap_or_default() {
-                    if !search.contains(suffix) {
-                        search.push(suffix.clone());
-                    }
-                }
-                Ok(DnsConfig::from_parts(
-                    scope.clone(),
-                    nameservers,
-                    search,
-                    Vec::new(),
-                    None,
-                ))
+    fn matches_desired(&self, current: &PlatformSnapshot, plan: &NormalizedConfig) -> bool {
+        match (Self::parse_resource(&current.resource), Self::data(current)) {
+            (Ok(ResourceKind::Adapter(slot)), Ok(WindowsSnapshot::Adapter(value))) => {
+                slot.matches(value, plan)
             }
-            WindowsSnapshot::Nrpt(state) => {
-                let Some(rule) = &state.rule else {
-                    return Ok(DnsConfig::from_parts(
-                        scope.clone(),
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        None,
-                    ));
-                };
-                let mut routing = Vec::new();
-                for namespace in &rule.namespaces {
-                    let Ok(suffix) = DnsSuffix::parse(namespace) else {
-                        continue;
-                    };
-                    if !routing.contains(&suffix) {
-                        routing.push(suffix);
-                    }
-                }
-                Ok(DnsConfig::from_parts(
-                    scope.clone(),
-                    rule.servers.clone(),
-                    Vec::new(),
-                    routing,
-                    None,
-                ))
+            (Ok(ResourceKind::Nrpt(key)), Ok(WindowsSnapshot::Nrpt(Some(entry)))) => {
+                nrpt::rules_from_plan(plan, &self.owner)
+                    .iter()
+                    .any(|rule| rule.key == key && rule == &entry.rule)
             }
+            _ => false,
         }
     }
 
@@ -568,14 +613,7 @@ mod tests {
         for domain in routing {
             builder = builder.routing_domain(*domain);
         }
-        crate::config::validate_against(
-            &builder.build().unwrap(),
-            &Capabilities::new(BackendKind::WindowsIpHelper)
-                .with_per_interface_dns(true)
-                .with_search_domains(true)
-                .with_split_dns(true),
-        )
-        .unwrap()
+        builder.build().unwrap().policy
     }
 
     fn rid(value: &str) -> ResourceId {
@@ -583,72 +621,91 @@ mod tests {
     }
 
     #[test]
-    fn resolve_resources_splits_interface_and_nrpt() {
+    fn numeric_plans_pin_the_adapter_even_when_only_nrpt_changes() {
         let backend = WindowsBackend::new("io.test");
-        let p = plan(&["1.1.1.1"], &["corp.example"]);
-        let resources = backend
-            .resolve_resources(&DnsScope::Interface(InterfaceSelector::Index(1)), &p)
+        let adapter = list_adapters()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.index != 0)
             .unwrap();
-        assert_eq!(resources.len(), 2);
-        assert!(resources[0].as_str().starts_with("windows:interface:"));
-        assert!(resources[1].as_str().starts_with("windows:nrpt:"));
+        let config =
+            DnsConfig::builder(DnsScope::Interface(InterfaceSelector::Index(adapter.index)))
+                .nameserver("192.0.2.53".parse().unwrap())
+                .routing_domain("corp.example")
+                .build()
+                .unwrap();
+        let crate::platform::Plan::Persistent {
+            resources,
+            pinned_guid,
+        } = backend.plan(&config, uuid::Uuid::new_v4()).unwrap()
+        else {
+            panic!("expected persistent targets");
+        };
+        assert_eq!(resources.len(), 1);
+        assert_eq!(backend.ownership(&resources[0]), crate::Ownership::Overlay);
+        assert_eq!(pinned_guid, Some(adapter.id));
     }
 
     #[test]
-    fn interface_matches_desired_and_ignores_other_kinds() {
+    fn split_and_search_never_write_default_servers() {
         let backend = WindowsBackend::new("io.test");
-        let p = plan(&["1.1.1.1"], &["corp.example"]);
-        let snapshot = WindowsSnapshot::Interface(InterfaceSnapshot {
-            interface: expected_interface_state(&p),
-        });
-        let platform = backend
-            .to_platform(
-                &rid("windows:interface:11111111-2222-3333-4444-555555555555"),
-                &snapshot,
-            )
-            .unwrap();
-        assert!(backend.matches_desired(&platform, &p));
-    }
-
-    #[test]
-    fn nrpt_matches_desired_per_resource() {
-        let backend = WindowsBackend::new("io.test");
-        let p = plan(&["1.1.1.1"], &["corp.example"]);
-        let rules = nrpt::rules_from_plan(&p, "io.test");
-        assert_eq!(rules.len(), 1);
-        let resource = ResourceId::new(format!("windows:nrpt:{}", rules[0].key)).unwrap();
-        let snapshot = WindowsSnapshot::Nrpt(NrptSnapshot {
-            rule: Some(rules[0].clone()),
-        });
-        let platform = backend.to_platform(&resource, &snapshot).unwrap();
-        assert!(backend.matches_desired(&platform, &p));
-
-        let mut stale = snapshot.clone();
-        if let WindowsSnapshot::Nrpt(nrpt_snapshot) = &mut stale {
-            nrpt_snapshot.rule.as_mut().unwrap().servers = vec!["9.9.9.9".parse().unwrap()];
+        let id = uuid::Uuid::new_v4();
+        let mut p = plan(&["192.0.2.53"], &["corp.example"]);
+        let resources = backend.targets(id, &p);
+        assert_eq!(resources.len(), 1);
+        assert!(resources[0].as_str().starts_with("windows:nrpt:"));
+        p.search_domains = p.routing_domains.clone();
+        let mixed = backend.targets(id, &p);
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed[2], resources[0]);
+        assert!(mixed[..2].iter().all(|r| r.as_str().ends_with(":search")));
+        p.default_route = Some(true);
+        let combined = backend.targets(id, &p);
+        assert_eq!(combined.len(), 5);
+        for field in AdapterField::for_adapter(id) {
+            let snapshot = WindowsBackend::to_platform(
+                &field.resource(),
+                WindowsSnapshot::Adapter(field.desired(&p)),
+            );
+            assert_eq!(
+                backend.ownership_identity(&field.resource()),
+                OwnershipIdentity::BestEffort
+            );
+            assert!(backend.matches_desired(&snapshot, &p));
+            assert!(WindowsBackend::validate_snapshot(&snapshot, "io.test", true).is_ok());
         }
-        let platform = backend.to_platform(&resource, &stale).unwrap();
-        assert!(!backend.matches_desired(&platform, &p));
     }
 
     #[test]
-    fn nrpt_restore_semantics() {
-        let _backend = WindowsBackend::new("io.test");
+    fn nrpt_ownership_includes_the_native_write_time() {
+        let backend = WindowsBackend::new("io.test");
         let p = plan(&["1.1.1.1"], &["corp.example"]);
-        let rules = nrpt::rules_from_plan(&p, "io.test");
-        let before_absent = WindowsSnapshot::Nrpt(NrptSnapshot { rule: None });
-        let before_present = WindowsSnapshot::Nrpt(NrptSnapshot {
-            rule: Some(rules[0].clone()),
-        });
-        assert_ne!(before_absent, before_present);
+        let rule = nrpt::rules_from_plan(&p, "io.test").remove(0);
+        let id = WindowsBackend::nrpt_resource(&rule);
+        let snap = |written| {
+            WindowsBackend::to_platform(
+                &id,
+                WindowsSnapshot::Nrpt(Some(nrpt::ObservedRule {
+                    rule: rule.clone(),
+                    written,
+                })),
+            )
+        };
+        assert_eq!(backend.ownership_identity(&id), OwnershipIdentity::Durable);
+        assert!(backend.matches_desired(&snap(1), &p));
+        assert!(backend.equivalent(&snap(1), &snap(2)));
+        assert!(!backend.owns_current(&snap(1), &snap(2)));
+        assert!(backend.check_vacant(&snap(1)).is_err());
+        assert!(WindowsBackend::validate_snapshot(&snap(1), "io.test", true).is_err());
+        assert!(WindowsBackend::validate_snapshot(&snap(1), "io.test", false).is_ok());
     }
 
     #[test]
     fn vanished_adapter_guid_is_gone() {
         let backend = WindowsBackend::new("io.test");
         let identity = ResourceIdentity::new(
-            BackendKind::WindowsIpHelper,
-            rid("windows:interface:00000000-0000-0000-0000-000000000000"),
+            KIND,
+            rid("windows:interface:00000000-0000-0000-0000-000000000000:ipv4:servers"),
             crate::platform::IdentityData::Untracked,
         );
         assert_eq!(

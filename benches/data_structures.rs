@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 use osdns::{DnsSuffix, ResourceId};
 
 const IDS: [&str; 3] = [
-    "linux:resolved:ifindex:7",
+    "linux:link:ifindex:7",
     "windows:interface:01234567-89ab-cdef-0123-456789abcdef",
     "macos:resolver:a-long-corporate-routing-domain.example.internal",
 ];

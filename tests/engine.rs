@@ -117,21 +117,26 @@ fn update_back_to_original_state_still_restores_cleanly() {
 }
 
 #[test]
-fn update_rejects_scope_change() {
+fn update_moves_to_new_target_and_releases_the_original() {
     let fixture = new_fixture("engine-update-scope");
     let lease = fixture.manager.apply(&config(1, "1.1.1.1")).unwrap();
     let other = DnsConfig::builder(iface_scope(2))
         .nameserver(ip("1.1.1.1"))
         .build()
         .unwrap();
-    let err = lease.update(&other).unwrap_err();
-    match err {
-        Error::UpdateRequiresRebind { owned, requested } => {
-            assert_eq!(owned, vec![resource_id(IFACE1)]);
-            assert_eq!(requested, vec![resource_id(IFACE2)]);
-        }
-        other => panic!("expected UpdateRequiresRebind, got {other:?}"),
-    }
+    let lease_id = lease.lease_id();
+    lease.update(&other).unwrap();
+    assert_eq!(lease.lease_id(), lease_id);
+    assert_eq!(lease.resources(), [resource_id(IFACE2)]);
+    assert_eq!(
+        fixture.fake.current_state(IFACE1).unwrap(),
+        Some(FakeState::Empty)
+    );
+    assert_eq!(
+        fixture.fake.current_state(IFACE2).unwrap(),
+        Some(state_with("1.1.1.1"))
+    );
+    assert_eq!(journal_files(&fixture.dir).len(), 1);
     lease.restore().unwrap();
 }
 
@@ -540,7 +545,7 @@ fn compensation_retains_the_identity_issued_by_restoration(#[case] external: boo
     let record = journal_record_json(&fixture.dir);
     assert_eq!(record["phase"], "Prepared");
     assert_eq!(
-        record["applied"]["data"]["generation"].as_u64(),
+        record["applied"]["data"]["fake"]["generation"].as_u64(),
         fixture.fake.generation(IFACE1).unwrap()
     );
     if external {

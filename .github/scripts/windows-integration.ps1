@@ -1,5 +1,14 @@
-# Run only on a disposable CI VM, as administrator. Never select its uplink.
+# Run only on a disposable CI VM or Windows Sandbox. Never select its uplink.
+param([string]$ArchiveDirectory, [switch]$ResolverLab)
+
 $ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -and
+    ($env:OSDNS_LAB_BACKEND -ne 'disposable-windows' -or $env:OSDNS_ALLOW_SYSTEM_MUTATION -ne '1')) {
+    throw 'Requires an explicitly opted-in disposable Windows guest'
+}
+if ($ResolverLab -and (!$ArchiveDirectory -or $env:OSDNS_LAB_BACKEND -ne 'disposable-windows' -or (Get-NetAdapter))) {
+    throw 'Resolver tests require prebuilt binaries and an isolated guest without an uplink'
+}
 $adapterName = 'osdns-ci-loopback'
 if (Get-NetAdapter -Name $adapterName -ErrorAction SilentlyContinue) {
     throw "Refusing to reuse existing adapter $adapterName"
@@ -70,8 +79,54 @@ try {
     Set-DnsClientServerAddress -InterfaceAlias $adapterName -ResetServerAddresses
     $env:OSDNS_TEST_INTERFACE = $adapterName
     $env:OSDNS_ALLOW_SYSTEM_MUTATION = '1'
-    cargo test --locked --all-features --test backend_matrix --test windows -- --nocapture --test-threads=1
-    if ($LASTEXITCODE -ne 0) { throw "Windows integration tests failed ($LASTEXITCODE)" }
+    if ($ArchiveDirectory) {
+        # The guest needs neither Cargo nor the checkout. Remap the package
+        # working directory and use the same test profile as native CI.
+        $work = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("osdns-" + [guid]::NewGuid()))
+        Copy-Item -LiteralPath (Join-Path $ArchiveDirectory 'Cargo.toml') -Destination $work.FullName
+        function Invoke-OsdnsGuestTests([string] $Filter, [switch] $Ignored) {
+            $arguments = @(
+                'nextest', 'run', '--profile', 'lab', '--no-tests', 'fail',
+                '--archive-file', ('"{0}"' -f (Join-Path $ArchiveDirectory 'dns.tar.zst')),
+                '--workspace-remap', ('"{0}"' -f $work.FullName),
+                '--config-file', ('"{0}"' -f (Join-Path $ArchiveDirectory 'nextest.toml')),
+                '-E', ('"{0}"' -f $Filter)
+            )
+            if ($Ignored) { $arguments += '--run-ignored', 'only' }
+            $options = @{
+                FilePath = Join-Path $ArchiveDirectory 'cargo-nextest.exe'
+                ArgumentList = $arguments
+                RedirectStandardOutput = Join-Path $work.FullName 'nextest.out'
+                RedirectStandardError = Join-Path $work.FullName 'nextest.err'
+            }
+            $test = Start-Process @options -WindowStyle Hidden -PassThru -Wait
+            Get-Content -Encoding utf8 -LiteralPath $options.RedirectStandardOutput, $options.RedirectStandardError
+            if ($test.ExitCode -ne 0) { throw "Windows Nextest run failed ($($test.ExitCode))" }
+        }
+        Invoke-OsdnsGuestTests 'binary(=backend_matrix) | binary(=windows)'
+        if ($ResolverLab) {
+            $addresses = @('192.0.2.53', '198.51.100.53', '203.0.113.53', '2001:db8::53')
+            foreach ($address in $addresses) {
+                $prefix = if ($address.Contains(':')) { 64 } else { 24 }
+                New-NetIPAddress -InterfaceAlias $adapterName -IPAddress $address -PrefixLength $prefix | Out-Null
+            }
+            $deadline = (Get-Date).AddSeconds(20)
+            do {
+                $ready = Get-NetIPAddress -InterfaceAlias $adapterName -AddressState Preferred |
+                    Where-Object { $addresses -contains $_.IPAddress }
+                if ($ready.Count -eq $addresses.Count) { break }
+                Start-Sleep -Milliseconds 100
+            } while ((Get-Date) -lt $deadline)
+            if ($ready.Count -ne $addresses.Count) { throw 'Test addresses are unavailable' }
+            Set-DnsClientServerAddress -InterfaceAlias $adapterName -ServerAddresses '192.0.2.53'
+            foreach ($case in 'adapter_and_nrpt_selection', 'offline_adapter_recovery') {
+                Invoke-OsdnsGuestTests "binary(=dns_lab) & test(=windows::$case)" -Ignored
+            }
+        }
+    } else {
+        cargo nextest run --workspace --locked --all-features --profile lab --no-tests fail --test backend_matrix --test windows
+        if ($LASTEXITCODE -ne 0) { throw "Windows integration tests failed ($LASTEXITCODE)" }
+    }
 } finally {
     pnputil /remove-device $deviceId
     if ($LASTEXITCODE -ne 0) { throw "Failed to remove disposable adapter $deviceId" }

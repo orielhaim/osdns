@@ -2,7 +2,7 @@
 //! faithfully represented or rejected before mutation; `None` preserves.
 //!
 //! Covers `default_route` preservation, the `default_route` capability,
-//! `UpdateRequiresRebind`, transactional multi-resource updates with fault
+//! resource transitions, transactional multi-resource updates with fault
 //! injection at every resource position, and the NetworkManager root-domain
 //! contract (via the shared text-config helpers exercised in unit tests).
 
@@ -189,37 +189,23 @@ fn supported_semantics_validate_and_match_exactly() {
     lease.restore().unwrap();
 }
 
-// ---- 5. typed rebind error ----
-
 #[test]
-fn update_to_different_resource_set_requires_rebind() {
+fn update_grows_and_shrinks_the_native_plan() {
     let fixture = new_multi_fixture("sem-rebind");
-    let lease = fixture
-        .manager
-        .apply(&routing_config(&["a.example"]))
-        .unwrap();
-    let before: Vec<_> = lease
-        .resources()
-        .iter()
-        .map(|r| r.as_str().to_string())
-        .collect();
+    let original = routing_config(&["a.example"]);
+    let lease = fixture.manager.apply(&original).unwrap();
+    let before = lease.resources();
     let expanded = routing_config(&["a.example", "b.example"]);
-    let err = lease.update(&expanded).unwrap_err();
-    match &err {
-        Error::UpdateRequiresRebind { owned, requested } => {
-            assert_eq!(owned.len(), 2);
-            assert_eq!(requested.len(), 3);
-        }
-        other => panic!("expected UpdateRequiresRebind, got {other:?}"),
-    }
-    // Nothing was mutated and the lease is still usable.
+    lease.update(&expanded).unwrap();
+    assert_eq!(lease.resources().len(), 3);
+    assert_eq!(lease.intent(), expanded);
+    assert_eq!(journal_files(&fixture.dir).len(), 3);
+    let removed = lease.resources().pop().unwrap();
+    lease.update(&original).unwrap();
+    assert_eq!(lease.resources(), before);
     assert_eq!(
-        lease
-            .resources()
-            .iter()
-            .map(|r| r.as_str().to_string())
-            .collect::<Vec<_>>(),
-        before
+        fixture.fake.current_state(removed.as_str()).unwrap(),
+        Some(FakeState::Empty)
     );
     assert_eq!(journal_files(&fixture.dir).len(), 2);
     lease.restore().unwrap();
@@ -315,7 +301,7 @@ fn update_failure_during_rollback_keeps_recoverable_journal(
             }
         );
         assert_eq!(
-            record["applied"]["data"]["state"]["Configured"]["nameservers"][0],
+            record["applied"]["data"]["fake"]["state"]["Configured"]["nameservers"][0],
             if record["resource"] == IFACE1 {
                 "8.8.8.8"
             } else {

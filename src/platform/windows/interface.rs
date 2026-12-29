@@ -13,6 +13,7 @@ use windows_strings::PCWSTR;
 use crate::capability::BackendKind;
 use crate::config::InterfaceSelector;
 use crate::error::{Error, Result};
+use crate::platform::ResourceStatus;
 use crate::platform::windows::error::{check_status, from_status, map_error, registry_not_found};
 use crate::platform::windows::ffi::{
     self, ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, DNS_INTERFACE_SETTINGS,
@@ -185,20 +186,40 @@ unsafe fn read_returned_settings(settings: &DNS_INTERFACE_SETTINGS) -> RawDnsSet
     }
 }
 
+fn settings_key(id: Uuid, protocol: &str) -> Result<Option<windows_registry::Key>> {
+    let path =
+        format!(r"SYSTEM\CurrentControlSet\Services\{protocol}\Parameters\Interfaces\{{{id}}}");
+    match open_hklm(&path, false) {
+        Ok(key) => Ok(Some(key)),
+        Err(error) if registry_not_found(&error) => Ok(None),
+        Err(error) => Err(map_error(
+            error,
+            "cannot inspect persistent adapter settings",
+        )),
+    }
+}
+
+pub(super) fn status(id: Uuid) -> Result<ResourceStatus> {
+    if list_adapters()?.iter().any(|adapter| adapter.id == id) {
+        return Ok(ResourceStatus::Same);
+    }
+    // Disabling a device removes it from IP Helper enumeration even though
+    // both stacks can retain overrides. Never discard their journals while
+    // the GUID still has persistent state, or write through a dormant key.
+    for protocol in ["Tcpip", "Tcpip6"] {
+        if settings_key(id, protocol)?.is_some() {
+            return Ok(ResourceStatus::Ambiguous);
+        }
+    }
+    Ok(ResourceStatus::Gone)
+}
+
 /// `GetInterfaceDnsSettings` requires `Flags = 0` and returns the IPv4 stack.
 /// There is no documented Get selector for IPv6, so configured IPv6 overrides
 /// are read from the Tcpip6 interface registry key.
 pub(crate) fn get_ipv6_dns_settings(id: Uuid) -> Result<RawDnsSettings> {
-    let path = format!(
-        r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\{{{}}}",
-        id
-    );
-    let key = match open_hklm(&path, false) {
-        Ok(key) => key,
-        Err(error) if registry_not_found(&error) => return Ok(RawDnsSettings::default()),
-        Err(error) => {
-            return Err(map_error(error, "cannot read IPv6 DNS configuration"));
-        }
+    let Some(key) = settings_key(id, "Tcpip6")? else {
+        return Ok(RawDnsSettings::default());
     };
     let read = |name: &str| -> Result<Option<String>> {
         match key.get_string(name) {
@@ -243,11 +264,18 @@ pub(crate) fn set_dns_settings(
     check_status(status, "SetInterfaceDnsSettings")
 }
 
-pub(crate) fn parse_address_list(text: &str) -> Vec<IpAddr> {
+pub(crate) fn parse_address_list(text: &str) -> Result<Vec<IpAddr>> {
     text.split([',', ' ', ';'])
         .map(|entry| entry.trim())
         .filter(|entry| !entry.is_empty())
-        .filter_map(|entry| entry.parse::<IpAddr>().ok())
+        .map(|entry| {
+            entry.parse::<IpAddr>().map_err(|_| {
+                Error::unsupported(
+                    BackendKind::WindowsIpHelper,
+                    "native DNS address cannot be represented as an IP address",
+                )
+            })
+        })
         .collect()
 }
 
@@ -399,7 +427,7 @@ mod tests {
 
     #[test]
     fn address_list_parsing() {
-        let list = parse_address_list("1.1.1.1, 8.8.8.8 ; 2606:4700:4700::1111 ,");
+        let list = parse_address_list("1.1.1.1, 8.8.8.8 ; 2606:4700:4700::1111 ,").unwrap();
         assert_eq!(
             list,
             vec![
@@ -408,8 +436,8 @@ mod tests {
                 "2606:4700:4700::1111".parse().unwrap(),
             ]
         );
-        assert!(parse_address_list("").is_empty());
-        assert!(parse_address_list("garbage 1.1.1.1").len() == 1);
+        assert!(parse_address_list("").unwrap().is_empty());
+        assert!(parse_address_list("garbage 1.1.1.1").is_err());
     }
 
     #[test]

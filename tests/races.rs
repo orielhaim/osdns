@@ -364,7 +364,7 @@ fn same_dns_generation_bump_is_not_ours_on_update_or_restore() {
     assert!(err.is_external_modification(), "{err:?}");
     assert_eq!(fixture.fake.generation(IFACE1).unwrap(), Some(external));
     assert_eq!(
-        journal_record_json(&fixture.dir)["applied"]["data"]["generation"],
+        journal_record_json(&fixture.dir)["applied"]["data"]["fake"]["generation"],
         serde_json::json!(ours)
     );
 
@@ -400,7 +400,7 @@ fn mutation_proof_is_not_replaced_by_equivalent_readback() {
     let record = journal_record_json(&fixture.dir);
     assert!(
         record["applied"].is_null()
-            || record["applied"]["data"]["generation"]
+            || record["applied"]["data"]["fake"]["generation"]
                 != serde_json::json!(fixture.fake.generation(IFACE1).unwrap().unwrap())
     );
     fixture

@@ -38,8 +38,18 @@ pub fn decode_journal_for_fuzzing(bytes: &[u8]) -> Result<()> {
 }
 
 /// Exercises resolv.conf parsing without platform I/O.
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd"))]
 pub fn parse_resolv_conf_for_fuzzing(bytes: &[u8]) -> Result<()> {
     crate::platform::text_config::parse_resolv_conf_content(bytes).map(|_| ())
+}
+
+/// Exercises Linux routing dump and notification decoding without opening a socket.
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "systemd-resolved", feature = "network-manager")
+))]
+pub fn parse_topology_for_fuzzing(bytes: &[u8]) {
+    crate::platform::linux::route::parse_datagram(bytes);
 }
 
 /// Exercises systemd-resolved and NetworkManager domain conversion.
@@ -54,7 +64,7 @@ pub fn parse_linux_domains_for_fuzzing(entries: &[String]) {
 }
 
 /// Exercises pure Windows GUID and address-list parsing on Windows.
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows"))]
 pub fn parse_windows_strings_for_fuzzing(text: &str) {
     let _ = crate::platform::windows::interface::parse_uuid(text);
     let _ = crate::platform::windows::interface::parse_address_list(text);
@@ -106,8 +116,7 @@ impl FakeDns {
     }
 
     /// Creates a fake backend that resolves interface scopes to a service
-    /// resource plus one resolver resource per routing domain, mirroring the
-    /// macOS backend shape, for multi-resource engine tests.
+    /// resource plus one resolver resource per routing domain.
     pub fn with_multi_resource(caps: crate::capability::Capabilities) -> Self {
         Self {
             backend: Arc::new(FakeBackend::with_multi_resource(caps)),
@@ -122,6 +131,16 @@ impl FakeDns {
         })?;
         self.backend.external_change(&id, state);
         Ok(())
+    }
+
+    /// Moves the default route, or removes it without deleting the interfaces.
+    pub fn set_default_interface(&self, index: Option<u32>) -> Result<()> {
+        self.backend.set_default_interface(index)
+    }
+
+    /// Gives the supplied selector a fresh native identity and emits a topology event.
+    pub fn recreate_interface(&self, index: u32, name: &str, state: FakeState) {
+        self.backend.recreate_interface(index, name.into(), state);
     }
 
     /// Simulates the resource disappearing (e.g. an interface being removed).
@@ -327,7 +346,7 @@ pub fn manager_for_testing_with_policy(
     let locks = ResourceLockManager::with_namespace(
         state_dir.join("locks"),
         lock_timeout,
-        fake.backend.lock_namespace().to_string(),
+        fake.backend.lock_namespace(),
     );
     locks.ensure_dir()?;
     let journal = JournalStore::open(state_dir.join("journal"))?;
@@ -347,7 +366,6 @@ pub fn manager_for_testing_with_policy(
         hook: Mutex::new(None),
         suppressions: Arc::default(),
         active: Mutex::new(HashMap::new()),
-        lease_tokens: Mutex::new(HashMap::new()),
         reconciler: Arc::new(crate::reconciliation::Reconciler::default()),
         enforce: Mutex::new(crate::manager::EnforceState::default()),
     })))
@@ -381,7 +399,6 @@ pub fn manager_for_backend(
         hook: Mutex::new(None),
         suppressions: Arc::default(),
         active: Mutex::new(HashMap::new()),
-        lease_tokens: Mutex::new(HashMap::new()),
         reconciler: Arc::new(crate::reconciliation::Reconciler::default()),
         enforce: Mutex::new(crate::manager::EnforceState::default()),
     })))

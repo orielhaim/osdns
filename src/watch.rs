@@ -18,14 +18,17 @@ use crate::platform::PlatformSnapshot;
 /// Variants are `#[non_exhaustive]` so new event kinds can be added without a
 /// breaking change. Match with a wildcard arm.
 ///
-/// Watch callbacks must only publish or coalesce events; expensive or
-/// mutating logic must never run inside a callback. Events caused by our own
-/// mutations are suppressed from the user callback path (under
-/// [`ConflictPolicy::Enforce`](crate::ConflictPolicy) the reconciler still
-/// observes them via read-back before suppression applies).
+/// These notifications invalidate prior observations. They can coalesce and
+/// can include the application's own changes. The public watch can suppress
+/// a recent, verified resource mutation. [`crate::ConflictPolicy::Enforce`]
+/// independently reads authoritative state before taking action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DnsEvent {
+    /// Link, address, route, or service-owner change. Re-evaluate logical targets.
+    TopologyChanged,
+    /// A resolver input or its aggregate output changed independently of a lease.
+    EffectiveConfigurationChanged,
     /// The resource's DNS configuration changed.
     ResourceChanged {
         /// The resource that changed.
@@ -39,10 +42,13 @@ pub enum DnsEvent {
 }
 
 impl DnsEvent {
-    pub(crate) fn resource(&self) -> &ResourceId {
+    /// The affected native resource, when this event names one.
+    pub fn resource(&self) -> Option<&ResourceId> {
         match self {
-            DnsEvent::ResourceChanged { resource } => resource,
-            DnsEvent::ResourceRemoved { resource } => resource,
+            Self::ResourceChanged { resource } | Self::ResourceRemoved { resource } => {
+                Some(resource)
+            }
+            Self::TopologyChanged | Self::EffectiveConfigurationChanged => None,
         }
     }
 }
@@ -270,7 +276,7 @@ impl SuppressionRegistry {
     }
 
     fn admit(&self, event: &DnsEvent, watch: u64, now: Instant) -> Option<Arc<Proof>> {
-        let resource = event.resource();
+        let resource = event.resource()?;
         if matches!(event, DnsEvent::ResourceRemoved { .. }) {
             // Invalidate pending notifications even when their admission window already closed.
             let gate = self.gates.lock().get(resource).and_then(Weak::upgrade);
@@ -406,7 +412,10 @@ pub(crate) fn spawn_coalescer(
 ) -> Result<Coalescer> {
     let watch = registry.register();
     let watch_id = watch.id;
-    let pending = Arc::new(Mutex::new(HashMap::<ResourceId, PendingEvent>::new()));
+    let pending = Arc::new(Mutex::new(HashMap::<
+        (Option<ResourceId>, bool),
+        PendingEvent,
+    >::new()));
     let worker_pending = Arc::clone(&pending);
     let (wake, rx) = mpsc::sync_channel::<()>(1);
     let flag = Arc::new(AtomicBool::new(false));
@@ -473,7 +482,10 @@ pub(crate) fn spawn_coalescer(
         let mut pending = pending.lock();
         let proof = registry.admit(event, watch_id, arrived);
         let queued = pending
-            .entry(event.resource().clone())
+            .entry((
+                event.resource().cloned(),
+                matches!(event, DnsEvent::TopologyChanged),
+            ))
             .or_insert_with(|| PendingEvent {
                 event: event.clone(),
                 proof: None,

@@ -1,34 +1,23 @@
-//! Watch DNS changes with native platform notifications and stop cleanly.
-//!
-//! The callback only enqueues; mutating APIs must never run inside it.
-//! Exits honestly when the backend has no watch support.
-
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+//! Observe the native resolver for five seconds without modifying it.
 
 use osdns::DnsManager;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 fn main() -> osdns::Result<()> {
     let manager = DnsManager::builder().owner("io.example.watch").build()?;
-
-    let caps = manager.capabilities()?;
-    println!("backend: {}", caps.backend);
-    if !caps.watch {
-        println!("change notifications are not supported on this backend; exiting");
-        return Ok(());
-    }
-
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::clone(&events);
+    let (send, events) = mpsc::sync_channel(32);
     let watch = manager.watch(Arc::new(move |event| {
-        sink.lock().unwrap().push(format!("{event:?}"));
+        // Keep callbacks short and let the application thread handle the work.
+        let _ = send.try_send(event.clone());
     }))?;
-
-    // Observe for a moment; external DNS changes during this window surface
-    // through the callback. Our own mutations are suppressed.
-    std::thread::sleep(Duration::from_secs(2));
-
+    let until = Instant::now() + Duration::from_secs(5);
+    while let Some(remaining) = until.checked_duration_since(Instant::now()) {
+        let Ok(event) = events.recv_timeout(remaining) else {
+            break;
+        };
+        println!("{event:?}");
+    }
     watch.stop();
-    println!("observed {} event(s)", events.lock().unwrap().len());
     Ok(())
 }

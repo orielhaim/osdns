@@ -1,5 +1,4 @@
-//! Native change notifications: `NotifyIpInterfaceChange` for interface
-//! events and `RegNotifyChangeKeyValue` for NRPT registry changes.
+//! Native interface, route and registry subscriptions.
 //!
 //! Callbacks only publish into the manager's bounded event sink, and
 //! notifications are never cancelled from inside their own callback.
@@ -9,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
 
-use windows_registry::{Key, Type};
+use windows_registry::Key;
 
 use crate::capability::BackendKind;
 use crate::error::{Error, Result};
@@ -24,15 +23,11 @@ use crate::watch::DnsEvent;
 
 const NRPT_WATCH_KEY: &str = r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters";
 
-fn resource_from_row(row: &MIB_IPINTERFACE_ROW) -> Option<ResourceId> {
+fn changed_adapter(row: &MIB_IPINTERFACE_ROW) -> Option<uuid::Uuid> {
     let mut guid = GUID::default();
-    // SAFETY: both pointers reference valid caller-owned memory for the call.
+    // SAFETY: Both pointers reference valid objects for the duration of the call.
     let status = unsafe { ffi::ConvertInterfaceLuidToGuid(&row.InterfaceLuid, &mut guid) };
-    if status != 0 {
-        return None;
-    }
-    let text = super::interface::guid_uuid(&guid);
-    ResourceId::new(format!("windows:interface:{text}")).ok()
+    (status == 0).then(|| super::interface::guid_uuid(&guid))
 }
 
 struct IpNotifyContext {
@@ -51,9 +46,37 @@ unsafe extern "system" fn ip_interface_callback(
     if context.flag.load(Ordering::Acquire) {
         return;
     }
+    // A different adapter can become primary without the old one's DNS changing.
+    (context.callback)(&DnsEvent::TopologyChanged);
     // SAFETY: a non-null row is valid for the duration of the callback.
-    if let Some(resource) = unsafe { row.as_ref() }.and_then(resource_from_row) {
-        (context.callback)(&DnsEvent::ResourceChanged { resource });
+    if let Some(row) = unsafe { row.as_ref() }
+        && let Some(id) = changed_adapter(row)
+    {
+        for field in super::AdapterField::for_adapter(id) {
+            let family = if field.ipv6 {
+                ffi::AF_INET6
+            } else {
+                ffi::AF_INET
+            };
+            if row.Family == family as ADDRESS_FAMILY || row.Family == AF_UNSPEC as ADDRESS_FAMILY {
+                (context.callback)(&DnsEvent::ResourceChanged {
+                    resource: field.resource(),
+                });
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn route_callback(
+    caller_context: *mut core::ffi::c_void,
+    _row: ffi::PMIB_IPFORWARD_ROW2,
+    _notification_type: MIB_NOTIFICATION_TYPE,
+) {
+    // SAFETY: As with interface changes, cancellation drains in-flight
+    // callbacks before their context is released.
+    let context = unsafe { &*caller_context.cast::<IpNotifyContext>() };
+    if !context.flag.load(Ordering::Acquire) {
+        (context.callback)(&DnsEvent::TopologyChanged);
     }
 }
 
@@ -96,29 +119,48 @@ pub(crate) fn start_ip_interface_watch(
     flag: Arc<std::sync::atomic::AtomicBool>,
     callback: Arc<dyn Fn(&DnsEvent) + Send + Sync>,
 ) -> Result<Box<dyn FnOnce() + Send>> {
-    let context = Box::into_raw(Box::new(IpNotifyContext { callback, flag }));
-
-    let mut notification: HANDLE = std::ptr::null_mut();
-    let status = unsafe {
-        ffi::NotifyIpInterfaceChange(
-            AF_UNSPEC as ADDRESS_FAMILY,
-            Some(ip_interface_callback),
-            context.cast(),
-            0,
-            &mut notification,
-        )
+    let register = |routes| {
+        let context = Box::into_raw(Box::new(IpNotifyContext {
+            callback: callback.clone(),
+            flag: flag.clone(),
+        }));
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: The initialized context outlives the registration. The row
+        // types are specified by the respective generated callback signatures.
+        let status = unsafe {
+            if routes {
+                ffi::NotifyRouteChange2(
+                    AF_UNSPEC as ADDRESS_FAMILY,
+                    Some(route_callback),
+                    context.cast(),
+                    0,
+                    &mut handle,
+                )
+            } else {
+                ffi::NotifyIpInterfaceChange(
+                    AF_UNSPEC as ADDRESS_FAMILY,
+                    Some(ip_interface_callback),
+                    context.cast(),
+                    0,
+                    &mut handle,
+                )
+            }
+        };
+        let name = if routes {
+            "NotifyRouteChange2"
+        } else {
+            "NotifyIpInterfaceChange"
+        };
+        if let Err(error) = check_status(status, name) {
+            // SAFETY: No registration was created on failure.
+            unsafe { drop(Box::from_raw(context)) };
+            return Err(error);
+        }
+        Ok(IpRegistration { handle, context })
     };
-    if let Err(error) = check_status(status, "NotifyIpInterfaceChange") {
-        // SAFETY: registration failed, so reclaim the context before the OS owns it.
-        unsafe { drop(Box::from_raw(context)) };
-        return Err(error);
-    }
-
-    let registration = IpRegistration {
-        handle: notification,
-        context,
-    };
-    Ok(Box::new(move || drop(registration)))
+    let interfaces = register(false)?;
+    let routes = register(true)?;
+    Ok(Box::new(move || drop((routes, interfaces))))
 }
 
 struct RegistryWatch {
@@ -198,8 +240,14 @@ pub(crate) fn start_nrpt_registry_watch(
                         break;
                     }
                 };
-                for (key, removed) in diff_rule_states(&seen, &current) {
-                    continue_with(&callback, key, removed);
+                let changed = diff_rule_states(&seen, &current);
+                if changed.is_empty() {
+                    // A coarse registry clock can coalesce two writes. The
+                    // notification still invalidates the aggregate policy.
+                    callback(&DnsEvent::EffectiveConfigurationChanged);
+                }
+                for (key, removed) in changed {
+                    publish_rule(&callback, key, removed);
                 }
                 seen = current;
             }
@@ -239,8 +287,9 @@ fn rearm_notify(watch: &RegistryWatch) -> Result<()> {
     check_status(status, "RegNotifyChangeKeyValue")
 }
 
-fn continue_with(callback: &Arc<dyn Fn(&DnsEvent) + Send + Sync>, key: &str, removed: bool) {
+fn publish_rule(callback: &Arc<dyn Fn(&DnsEvent) + Send + Sync>, key: &str, removed: bool) {
     let Ok(resource) = ResourceId::new(format!("windows:nrpt:{key}")) else {
+        callback(&DnsEvent::EffectiveConfigurationChanged);
         return;
     };
     let event = if removed {
@@ -251,53 +300,28 @@ fn continue_with(callback: &Arc<dyn Fn(&DnsEvent) + Send + Sync>, key: &str, rem
     callback(&event);
 }
 
-type RuleValues = Vec<Option<(Type, Vec<u8>)>>;
-
-fn rule_fingerprint(key: &Key) -> Result<RuleValues> {
-    [
-        "Name",
-        "GenericDNSServers",
-        "ConfigOptions",
-        "Version",
-        "Comment",
-        "DisplayName",
-    ]
-    .into_iter()
-    .map(|name| match key.get_value(name) {
-        Ok(value) => Ok(Some((value.ty(), value.to_vec()))),
-        Err(error) if super::error::registry_not_found(&error) => Ok(None),
-        Err(error) => Err(map_error(error, "NRPT watch value")),
-    })
-    .collect()
-}
-
-type RuleStates = std::collections::BTreeMap<String, RuleValues>;
+type RuleStates = std::collections::BTreeMap<String, u64>;
 
 fn snapshot_nrpt_rule_states() -> Result<RuleStates> {
-    use super::nrpt::NRPT_BASE;
-    let base = match open_hklm(NRPT_BASE, false) {
+    let base = match open_hklm(super::nrpt::NRPT_BASE, false) {
         Ok(base) => base,
         Err(error) if super::error::registry_not_found(&error) => return Ok(Default::default()),
         Err(error) => return Err(map_error(error, "NRPT watch snapshot")),
     };
-    let mut out = std::collections::BTreeMap::new();
-    let key_names = key_names(&base)?;
-    for key_name in key_names {
-        let rule_key = base
-            .open(&key_name)
-            .map_err(|error| map_error(error, "NRPT watch rule"))?;
-        let fingerprint = rule_fingerprint(&rule_key)?;
-        out.insert(key_name, fingerprint);
-    }
-    Ok(out)
+    rule_stamps(&base)
 }
 
-fn key_names(key: &Key) -> Result<Vec<String>> {
-    let mut names = Vec::new();
+// RegEnumKeyExW already returns the last write time. Avoid opening every
+// rule and materializing registry values just to detect an invalidation.
+fn rule_stamps(key: &Key) -> Result<RuleStates> {
+    let mut states = RuleStates::new();
     for index in 0.. {
         // Registry key names are limited to 255 UTF-16 code units.
         let mut name = [0u16; 256];
         let mut len = name.len() as u32;
+        let mut stamp = ffi::FILETIME::default();
+        // SAFETY: the key is open, the sized UTF-16 buffer lives through the
+        // call and the optional FILETIME output points to writable storage.
         let status = unsafe {
             ffi::RegEnumKeyExW(
                 key.as_raw().cast(),
@@ -307,18 +331,21 @@ fn key_names(key: &Key) -> Result<Vec<String>> {
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                &mut stamp,
             )
         };
         if status == ffi::ERROR_NO_MORE_ITEMS {
-            return Ok(names);
+            return Ok(states);
         }
         check_status(status, "RegEnumKeyExW (NRPT watch)")?;
         let name = String::from_utf16(&name[..len as usize]).map_err(|_| Error::Platform {
             backend: BackendKind::WindowsIpHelper,
             message: "NRPT key has an invalid UTF-16 name".to_string(),
         })?;
-        names.push(name);
+        states.insert(
+            name,
+            (u64::from(stamp.dwHighDateTime) << 32) | u64::from(stamp.dwLowDateTime),
+        );
     }
     unreachable!()
 }
@@ -377,27 +404,25 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_tracks_namespaces_servers_and_options() {
-        let base = windows_registry::CURRENT_USER
-            .create("SOFTWARE/osdns-fingerprint-test")
-            .unwrap();
+    fn native_stamps_track_changed_then_restored_values_and_foreign_fields() {
+        let path = format!(r"Software\osdns-watch-{}", uuid::Uuid::new_v4());
+        let base = windows_registry::CURRENT_USER.create(&path).unwrap();
         let rule = base.create("rule-x").unwrap();
-        rule.set_multi_string("Name", &[".corp.example"]).unwrap();
-        rule.set_string("GenericDNSServers", "1.1.1.1").unwrap();
-        rule.set_u32("ConfigOptions", 8).unwrap();
-        rule.set_u32("Version", 1).unwrap();
-        let before = rule_fingerprint(&rule).unwrap();
-
-        rule.set_string("GenericDNSServers", "8.8.8.8").unwrap();
-        let after_servers = rule_fingerprint(&rule).unwrap();
-        assert_ne!(before, after_servers);
-
-        rule.set_multi_string("Name", &[".other.example"]).unwrap();
-        let after_names = rule_fingerprint(&rule).unwrap();
-        assert_ne!(after_servers, after_names);
-
-        let _ = base.remove_tree("rule-x");
-        let _ = windows_registry::CURRENT_USER.remove_tree("SOFTWARE/osdns-fingerprint-test");
+        rule.set_string("Comment", "marker").unwrap();
+        let before = rule_stamps(&base).unwrap();
+        // Windows can optimize a set to the identical bytes into a no-op.
+        // Make a real change before writing the original bytes back.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        rule.set_string("Comment", "other").unwrap();
+        rule.set_string("Comment", "marker").unwrap();
+        let restored = rule_stamps(&base).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        rule.set_string("AdditionalValue", "external").unwrap();
+        let extended = rule_stamps(&base).unwrap();
+        drop((base, rule));
+        windows_registry::CURRENT_USER.remove_tree(&path).unwrap();
+        assert_eq!(diff_rule_states(&before, &restored), [("rule-x", false)]);
+        assert_eq!(diff_rule_states(&restored, &extended), [("rule-x", false)]);
     }
 
     #[test]

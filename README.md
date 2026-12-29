@@ -5,458 +5,242 @@
 
 [![osdns banner image](https://github.com/orielhaim/osdns/blob/master/docs/banner.png?raw=true)](https://github.com/orielhaim/osdns)
 
-Transactional control of operating-system DNS configuration.
+Rust DNS configuration for Linux, macOS, Windows, FreeBSD and NetBSD. Give
+`osdns` a resolver policy and hold the returned lease for as long as the
+policy should apply. The library tracks what it installed and checks what
+still belongs to the lease before releasing it.
 
-`osdns` provides a Rust API for reading, applying, watching, reconciling, and restoring host DNS configuration on Linux, FreeBSD, NetBSD, Windows, and macOS.
+**DNS configuration cannot guarantee traffic isolation.** More-specific or
+scoped rules, fallback, caches, other VPNs and applications with their own DNS
+clients can send queries elsewhere. A VPN that must block such traffic needs
+separate routing and firewall controls, including during startup and outages.
 
-It is intended for VPNs, mesh networks, local DNS proxies, tunnels, security agents, and other software that needs to modify the host resolver without taking ownership of unrelated system state.
-
-`osdns` is not a DNS resolver, DNS server, or DNS protocol implementation.
-
-## Principle
-
-DNS configuration is shared mutable state. DHCP clients, NetworkManager, systemd-resolved, VPNs, administrators, MDM software, and other processes may modify it while an application is running.
-
-`osdns` therefore treats DNS changes as owned transactions rather than plain setter calls.
-
-A mutation is:
-
-1. locked per resource;
-2. captured;
-3. journaled;
-4. applied;
-5. read back and verified;
-6. restored only while ownership can still be established.
-
-If another actor changes the resource, `osdns` does not blindly restore an old snapshot. The exact proof and race guarantees are backend-specific: inspect `Capabilities::ownership_identity`, `mutation_guard`, and `resource_binding`. `BestEffort` ownership may not detect an equivalent rewrite, and `PreflightOnly` binding means the native API leaves a final selector-reuse race after the last identity check.
-
-## Supported platforms
-
-| Platform | Backend                   | DNS                     | Split DNS         | Watching                           |
-| -------- | ------------------------- | ----------------------- | ----------------- | ---------------------------------- |
-| Linux    | systemd-resolved          | per-link                | routing domains   | D-Bus                              |
-| Linux    | NetworkManager            | per-interface           | backend-dependent | D-Bus                              |
-| Linux    | Openresolv (`resolvconf`) | global source record    | no                | state-directory events             |
-| Linux    | `/etc/resolv.conf`        | global                  | no                | inotify                            |
-| FreeBSD  | Openresolv (`resolvconf`) | global source record    | no                | kqueue via `notify`                |
-| FreeBSD  | `/etc/resolv.conf`        | global, unmanaged only  | no                | kqueue via `notify`                |
-| NetBSD   | Openresolv (`resolvconf`) | global source record    | no                | kqueue via `notify`                |
-| NetBSD   | `/etc/resolv.conf`        | global, unmanaged only  | no                | kqueue via `notify`                |
-| Windows  | IP Helper                 | per-interface IPv4/IPv6 | NRPT              | IP Helper + registry notifications |
-| macOS    | SystemConfiguration       | per-service             | `/etc/resolver`   | SCDynamicStore + FSEvents          |
-
-Backend selection is based on live DNS ownership, not on installed programs. The `BackendKind::Resolvconf` backend is specifically Openresolv's `resolvconf(8)` implementation; it requires Openresolv 3.12 or newer, parses and verifies the Openresolv version and key store before use, and rejects passthrough mode. Classic Debian `resolvconf` is rejected rather than treated as compatible. On BSD, an exact Openresolv signature in `/etc/resolv.conf` is also required before osdns will use the backend. The key store must be identifiable through its standard state directories; custom `state_dir` layouts and complex or ambiguous `resolvconf.conf` shell syntax fail closed because osdns never sources that file.
-
-Openresolv records feed one libc-global resolver. They are not per-interface routes, so `per_interface_dns` and `split_dns` are false. BSD interface enumeration is informational; `DnsScope::Interface` is unsupported. `snapshot(Global)` reports the effective generated libc resolver state, including contributions from all Openresolv records; the owner-tagged source record remains private transaction state. The active libc file must contain the requested values after apply; changes to that file or another Openresolv record are treated as global external changes. FreeBSD and NetBSD libc limits of three nameservers and six search domains are checked before mutation; the search-list limit is 256 characters on FreeBSD and 1024 on NetBSD.
-
-Direct BSD `/etc/resolv.conf` mutation is limited to an unmanaged, single-link regular file. Symlinks, generated files, hard links, file flags, ACLs, and extended attributes are refused rather than stripped or replaced unsafely. Linux direct mutation preserves the captured mode and owner, and refuses hard links and extended attributes it cannot preserve. Neither direct backend provides atomic comparison against concurrent privileged edits.
-
-systemd-resolved preserves custom DNS server ports and TLS names in its native
-snapshots. NetworkManager preserves extended `dns-data` entries. If a current
-server list cannot be represented as IP addresses alone, `snapshot()` returns
-`Error::Unsupported`; transactions can still preserve and restore those native
-settings. Older systemd-resolved journals that could have omitted port and TLS
-name data are retained when safe recovery cannot be established.
-
-Platform capabilities are exposed at runtime through `DnsManager::capabilities()`.
-
-Existing Windows NRPT rules keep their namespace, owner marker and policy fields
-fixed. An update publishes only the server-list registry value, avoiding mixed
-old/new fields across a process crash. Registry errors remain indeterminate;
-recovery never adopts an unverified Prepared update merely because DNS values
-match the desired configuration. This does not promise power-loss durability,
-atomic DNS-client activation, or atomic updates across several rules/interfaces.
-Concurrent registry writers can still race the preflight check.
-
-On macOS, scoped resolver creation uses exclusive rename so an entry appearing
-before publication is preserved. Replacement and deletion of an existing file
-still have a final comparison-to-rename/unlink race with another privileged writer.
-The backend advertises `Unconditional` mutation and `PreflightOnly` resource binding.
-
-## Usage
+## Start here
 
 ```toml
 [dependencies]
-osdns = "0.3"
+osdns = "0.4"
 ```
 
-Create a manager with an application-specific owner identifier:
+Rust 1.95 or newer is required. Configuration calls are synchronous. Mutations
+usually require elevated privileges and the library never elevates itself.
 
 ```rust
-use osdns::{DnsManager, DnsScope, InterfaceSelector};
+use osdns::{ConflictPolicy, DnsConfig, DnsManager, LeaseStatus};
 
-fn main() -> osdns::Result<()> {
-    let dns = DnsManager::builder()
-        .owner("io.example.agent")
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let manager = DnsManager::builder()
+        .owner("io.example.vpn")
+        .conflict_policy(ConflictPolicy::Enforce)
         .build()?;
 
-    let caps = dns.capabilities()?;
-
-    println!("backend: {}", caps.backend);
-
-    let scope = if caps.per_interface_dns {
-        DnsScope::Interface(InterfaceSelector::Default)
-    } else {
-        DnsScope::Global
-    };
-    let current = dns.snapshot(&scope)?;
-
-    println!("{current:?}");
-
-    Ok(())
-}
-```
-
-### Apply DNS configuration
-
-```rust
-use osdns::{
-    DnsConfig,
-    DnsManager,
-    DnsScope,
-    InterfaceSelector,
-};
-
-fn main() -> osdns::Result<()> {
-    let dns = DnsManager::builder()
-        .owner("io.example.agent")
+    let caps = manager.capabilities()?;
+    let policy = DnsConfig::builder(caps.default_scope())
+        .nameserver("192.0.2.53".parse()?)
         .build()?;
+    manager.validate(&policy)?;
 
-    let caps = dns.capabilities()?;
-    let scope = if caps.per_interface_dns {
-        DnsScope::Interface(InterfaceSelector::Default)
-    } else {
-        DnsScope::Global
-    };
-    let config = DnsConfig::builder(scope)
-    .nameserver("1.1.1.1".parse().unwrap())
-    .build()?;
-
-    dns.validate(&config)?;
-
-    let lease = dns.apply(&config)?;
-
-    // The DNS configuration remains owned by this lease.
-
-    lease.restore()?;
-
-    Ok(())
-}
-```
-
-`apply()` returns a `Lease`. The lease owns every OS resource modified by that operation and holds the corresponding inter-process locks for its lifetime.
-
-`restore()` is explicit and is the preferred way to release a lease.
-
-Dropping a lease performs best-effort restoration, but correctness does not depend on `Drop`.
-
-## Split DNS
-
-Routing domains are part of the platform-neutral configuration model:
-
-```rust
-let config = DnsConfig::builder(DnsScope::Interface(
-    InterfaceSelector::Default,
-))
-.nameserver("100.64.0.53".parse()?)
-.routing_domain("corp.example")
-.routing_domain("internal.example")
-.build()?;
-```
-
-The exact mechanism depends on the active backend:
-
-- systemd-resolved routing domains on Linux;
-- NetworkManager DNS routing where supported;
-- NRPT rules on Windows;
-- scoped `/etc/resolver/<domain>` resolvers on macOS.
-
-Openresolv's private-key mode is not exposed as split DNS. It requires a separately configured local resolver and does not change the semantics of libc's global resolver.
-
-Unsupported configurations are rejected before mutation.
-
-## Restoring safely
-
-Consider the following sequence:
-
-```text
-original:   1.1.1.1
-osdns:      127.0.0.1
-external:   9.9.9.9
-```
-
-A naive DNS manager may restore `1.1.1.1` and destroy the external change.
-
-`osdns` compares the current state with the exact state applied by the lease.
-
-If the current state is no longer ours, restoration fails with `Error::ExternalModification` and does not modify the resource.
-
-```rust
-match lease.restore() {
-    Ok(()) => {}
-
-    Err(failure) if failure.error.is_external_modification() => {
-        // The machine has been changed by another actor.
-        //
-        // Keep the lease to retry restoration, or abandon our ownership
-        // claim and leave the external state untouched.
-        failure.lease.abandon()?;
+    let lease = manager.apply(&policy)?;
+    match lease.status() {
+        LeaseStatus::Installed(evidence) => println!("Verified {evidence:?}"),
+        other => eprintln!("Check the resolver before continuing. {other:?}"),
     }
-
-    Err(failure) => return Err(failure.error),
+    // Keep the lease here while the tunnel is in use.
+    lease.restore()?;
+    Ok(())
 }
 ```
 
-## Crash recovery
+The addresses in the examples are for documentation. Use a reachable DNS
+server when testing. Run `cargo run --example basic` without arguments to
+inspect the current configuration. See [examples](examples/) for opt-in
+mutations and subscription handling.
 
-Journal files and resource locks use `private-fs` directory capabilities. Journal
-publication and removal request full durability through retained directory handles.
-DNS files under system directories use their backend-specific metadata and ownership
-rules; they are not private application files.
+## Express a policy
 
-The transaction order is:
-
-```text
-capture
-  ↓
-write Prepared
-  ↓
-fsync
-  ↓
-apply
-  ↓
-read back
-  ↓
-verify
-  ↓
-write Applied
-  ↓
-fsync
-```
-
-A process crash may release an OS lock without removing its journal.
-
-Stale transactions can be inspected and recovered with:
+- `caps.default_scope()` chooses a system-wide policy where supported. Elsewhere
+  it follows the default interface. Use `DnsScope::Interface` with a name to
+  follow a specific interface or an index to pin an incarnation. Ambiguous
+  default routes require an explicit choice.
+- `routing_domain("corp.example")` selects the upstreams for that suffix.
+  `search_domain("corp.example")` also requests expansion of short names.
+  A nonempty routing list without a root or explicit default is split-only.
+  On several native resolvers searchable domains participate in routing too.
+- Use `default_route(true)` to combine default and suffix routing on a
+  backend with an explicit default switch. A root routing domain `"."` is
+  a catch-all on supporting backends. On resolved, omitting the switch keeps
+  the link's current default participation except for split-only requests.
+- `Preference::Preferred` is the default. `Preference::Exclusive` requires
+  support for excluding competing resolver inputs. `priority(n)` requests a
+  native numeric order, with lower numbers preferred among numbered inputs.
+- One policy has one ordered list of IP addresses. `apply_all(&policies)`
+  returns independent leases for different server lists where their resources
+  can coexist. If a later installation fails it attempts cleanup in reverse
+  order. A batch and a change of targets can both have visible intermediate states.
 
 ```rust
-let outcomes = dns.recover_stale()?;
+use osdns::{DnsConfig, DnsManager, Lease};
 
-for outcome in outcomes {
-    println!("{outcome:?}");
+fn install_internal(manager: &DnsManager) -> osdns::Result<Lease> {
+    let caps = manager.capabilities()?;
+    let policy = DnsConfig::builder(caps.default_scope())
+        .nameserver("2001:db8::53".parse().unwrap())
+        .routing_domain("corp.example")
+        .build()?;
+    manager.validate(&policy)?;
+    manager.apply(&policy)
 }
 ```
 
-Recovery never guesses ownership.
+Check `caps.split_dns` and `caps.routing_only` separately. A `Support` value
+can be `Native`, `Unsupported` or `Conditional { available, requirement }`.
+Use `.available()` for the last probe and `manager.validate(&policy)` for the
+whole combination. The host can change between validation and installation.
 
-If current state no longer matches either side of a recorded transaction, the resource is reported as an external conflict and left untouched.
+## Choose a backend
 
-Unknown or corrupt journal formats fail closed. Only schema 4 is accepted.
-Restore or explicitly abandon old journals using the version that wrote them
-before upgrading; incompatible state is retained and never silently ignored.
-Recovery processes only the manager's application owner tag. A different tag is
-reported as `ForeignOwner`; it is not an operating-system authorization boundary.
-
-If an Applied write fails after verification, the live lease retains its proof
-and retries finalization. A crash before finalization may require manual conflict
-resolution because recovery cannot use volatile proof.
-
-If an Enforce rebase cannot durably roll back an ambiguous journal publication,
-`Lease::pending_durability()` reports the resource. Further mutation waits for the
-previous journal record to be durably repaired; successful terminal cleanup can
-also resolve it. The reconciler keeps retrying with its normal backoff.
-
-## External changes
-
-Two conflict policies are available.
-
-### Cooperative
-
-The default.
-
-```rust
-use osdns::ConflictPolicy;
-
-let dns = DnsManager::builder()
-    .owner("io.example.agent")
-    .conflict_policy(ConflictPolicy::Cooperative)
-    .build()?;
-```
-
-External modifications are never automatically overwritten.
-
-### Enforce
-
-For software such as active VPN, mesh, and tunnel agents:
-
-```rust
-let dns = DnsManager::builder()
-    .owner("io.example.agent")
-    .conflict_policy(ConflictPolicy::Enforce)
-    .build()?;
-```
-
-When an Enforce lease is active, external changes to resources owned by that
-lease are reconciled. Public [`watch()`](#watching) subscriptions are optional
-observability hooks and are not required for Enforce.
-
-The reconciler:
-
-- waits for stable authoritative state;
-- coalesces repeated events;
-- distinguishes our own changes from external changes by read-back;
-- rebases the lease onto the new external state;
-- reapplies the desired overlay transactionally;
-- updates the durable journal;
-- uses bounded retries and a feedback-loop circuit breaker.
-
-Restoring a rebased lease returns to the new external base, not the state that existed when the original lease was created.
-
-The first active Enforce lease starts internal observation automatically; the
-last lease ending stops it.
-
-## Watching
-
-```rust
-use std::sync::Arc;
-
-let watch = dns.watch(Arc::new(|event| {
-    println!("{event:?}");
-}))?;
-
-// ...
-
-watch.stop();
-```
-
-Watchers use native platform notifications.
-
-`osdns` does not poll DNS configuration.
-
-Public events are coalesced and checked against authoritative state on a worker.
-Only notifications received during or shortly after a verified mutation can be
-suppressed. Backends that compare DNS values alone cannot distinguish a concurrent
-equivalent rewrite from the mutation's own notification.
-`WatchHandle::is_active()` reports interruption, including incomplete D-Bus
-recovery. The Linux D-Bus watches retry automatically. Enforce resubscribes
-to stopped watches with backoff and rescans active resources.
-`observation_health()` and `pending_reconciliation()` expose internal Enforce health.
-Transient errors continue scheduled retries rather than abandoning enforcement.
-
-## Updating a lease
-
-A live lease can change its desired configuration without releasing ownership:
-
-```rust
-let lease = dns.apply(&first)?;
-
-lease.update(&second)?;
-
-lease.restore()?;
-```
-
-An update cannot silently change the set of OS resources owned by the lease.
-
-## Capabilities
-
-Platform behavior is not artificially flattened.
-
-```rust
-let caps = dns.capabilities()?;
-
-if caps.split_dns {
-    // routing domains are available on this backend
-}
-```
-
-Available capability fields include:
-
-```text
-read
-global_dns
-per_interface_dns
-search_domains
-split_dns
-default_route
-watch
-cache_flush
-mutation_guard
-ownership_identity
-resource_binding
-```
-
-Applications should use capabilities when behavior depends on a platform-specific facility.
-
-## Privileges
-
-Changing system DNS usually requires elevated privileges.
-
-`osdns` never attempts privilege escalation.
-
-Insufficient permissions are returned as:
-
-```rust
-Error::RequiresPrivilege(...)
-```
-
-The caller is responsible for running the process with the appropriate OS privileges.
-
-## Runtime
-
-`osdns` has no async runtime dependency.
-
-It does not require Tokio or async-std.
-
-Configuration changes are control-plane operations. Native blocking APIs are used where appropriate; native watcher threads are started for public watch subscriptions and for the internal observation required by active Enforce leases.
-
-Primary backends use native APIs directly. The Openresolv backend invokes its
-`resolvconf(8)` utility directly after verifying the implementation, live
-ownership, and key store; it never evaluates `/etc/resolvconf.conf` itself.
-
-## Features
-
-The default feature set is empty.
+Defaults include all native backends for the build target. To build only the
+Debian and Openresolv backends on Linux, use
 
 ```toml
-osdns = { version = "0.3", features = ["tracing"] }
+[dependencies]
+osdns = { version = "0.4", default-features = false, features = ["debian-resolvconf", "openresolv"] }
 ```
 
-### `tracing`
+| Cargo feature | Target and native resource | Split DNS | Ownership and verification |
+| --- | --- | --- | --- |
+| `systemd-resolved` | Linux, per-link D-Bus settings | Routing and search domains | Shared link fields, native read-back |
+| `network-manager` | Linux, applied connection | With the resolved or dnsmasq plugin | Shared settings, version-guarded Reapply |
+| `debian-resolvconf` | Linux, classic source record | Unsupported | Independent record, generated resolver order |
+| `openresolv` | Linux and BSD, native source record | Verified local dnsmasq or Unbound on Linux | Independent record, resolver order or forwarding rules |
+| `resolv-conf` | Linux and BSD, unmanaged `/etc/resolv.conf` | Unsupported | Shared file, contents and file identity |
+| `macos` | SystemConfiguration synthetic services | Supplemental match domains | Session lifetime and unscoped resolver order. Named services use shared fields |
+| `windows` | IP Helper adapter fields and NRPT | Namespace rules | Shared per-family fields and independent registry rules, native read-back |
 
-Enables integration with the `tracing` ecosystem.
+`tracing` enables diagnostic events. `test-util` exposes the in-memory
+backend and fault injection. Neither is enabled by default. A Linux build
+without both D-Bus backends omits zbus, zruntime and Netlink. Applications
+need no external executor. A build with no applicable backend can still use
+the policy types.
 
-### `test-util`
+`DnsManager::builder().backend(BackendSelection::Require(kind))` restricts
+selection. `Prefer(kind)` allows autodetection when the preference is unsuitable.
+`Auto` follows the active resolver owner. `BackendKind::is_compiled()` only
+describes the build. An excluded required backend yields `BackendNotCompiled`.
+Unknown managers, managed symlinks and unverified resolvconf implementations
+block direct file writes. A manager never silently changes backend underneath a
+lease. Rediscover after a lasting change of resolver manager.
 
-Exposes the in-memory backend and fault-injection utilities used to test applications built on `osdns`.
+### Native constraints
 
-It is intended for tests, not production builds.
+**Linux D-Bus.** When NetworkManager feeds systemd-resolved, automatic
+selection prefers NetworkManager because it can republish every managed
+link. For an unmanaged tunnel use `Require(BackendKind::SystemdResolved)`
+when resolved is the active resolver. Competing IPv4 and IPv6 defaults,
+unresolved multipath and missing main-table defaults require a specific link.
+A NetworkManager split policy needs a split-capable DNS plugin. When using
+resolved, osdns also checks the propagated servers and domains and rejects a
+private link that resolved still treats as a DNS default. Native settings can
+disappear during a daemon restart. Enforce repairs eligible links after the
+event, leaving a window in which the system can select other resolvers.
 
-## MSRV
+**Debian classic resolvconf.** Each lease registers a unique `tun0.osdns-…`
+source using `-a` and withdraws it using `-d`. The system's `interface-order`,
+head and tail inputs decide precedence. osdns leaves them alone and checks the
+generated nameserver and search prefixes. Disabled or postponed updates,
+conflicting rotation and failed hooks can make registration ineffective.
+Debian has no osdns metric, private or exclusive mode.
 
-The minimum supported Rust version is:
+**Openresolv.** The standard key store and generated resolver signature must
+agree with the configured output. The supported range is 3.12 and newer in
+the 3.x series, plus the verified FreeBSD base-system 3.9.2 layout. Ambiguous
+shell configuration, redirected state and passthrough mode are refused.
+A private record requires a verified loopback path, a live subscriber and
+matching generated rules. With `-p`, request the same ordered routing and
+search suffixes. A verified `-pp` installation also supports routing-only
+private records. `-x` excludes other inputs for a default policy. An explicit
+`-m` metric may rank below unnumbered records. The library neither installs
+nor reconfigures a forwarding daemon. BIND and unverified subscribers do
+not advertise split support.
 
-```text
-1.95
-```
+**macOS.** Global and default-interface policies create one or two synthetic
+`State:/Network/Service/<UUID>/DNS` keys without choosing a physical uplink.
+A temporary key is created exclusively, updated through its owning session and
+released by closing that session. An ordinary privileged writer can detach a
+key. A surviving foreign key is reported and left intact. Search and
+routing-only groups have separate lifetimes. Named physical services accept
+servers and search domains. Switching between a session and shared service
+settings requires a separate lease. Numeric selectors are unsupported. There is no
+`/etc/resolver` fallback or Network Extension entitlement requirement.
+See [macOS validation](docs/validation.md#macos) for native coverage and hardware requirements.
 
-## Safety
+**Windows.** A split-only policy leaves adapter nameservers intact. Search
+lists and ordinary servers are separate IPv4 and IPv6 resources. NRPT rules
+are machine-wide and can interact with Group Policy. A disabled adapter
+may keep its settings. Recovery retains ambiguous claims for another pass
+after the adapter is re-enabled.
 
-Platform FFI is isolated in platform-specific modules.
+**BSD.** Only global policies are supported. Native libc nameserver and
+search limits are checked. A process can continue using its cached resolver
+configuration after a change.
 
-The crate enables:
+## Lifetime, observation and recovery
 
-```rust
-#![deny(unsafe_op_in_unsafe_fn)]
-```
+1. Give each application a stable owner ID and keep its state directory across
+   restarts. Call `manager.recover_stale()?` at startup and inspect each
+   `RecoveryOutcome`. A successful scan may contain busy, foreign, ambiguous,
+   failed or conflicting records.
+2. `apply` plans the native resources. Inspect `lease.ownership(&resource)` for
+   each entry in `lease.resources()`. Session keys require no journal. Persistent
+   overlays record evidence for removal. Shared mutations also record the exact
+   fields or file that must be restored.
+3. `lease.update(&next)` keeps the lease ID. Use `lease.intent()` to read the
+   accepted policy. `UpdatePending` and `CleanupPending` mean the replacement
+   verified and publication or cleanup needs another attempt. Keep the lease,
+   inspect `pending_durability()` and call `refresh()`. An initial installation
+   can also retain unpublished evidence. Check it before relying on crash recovery.
+4. `lease.status()` separates `Installed(Verification)`, `Conflict`, `Degraded`
+   and `Indeterminate`. Installed describes configuration evidence. A
+   `manager.snapshot(&scope)` reads public settings, which may be an aggregate
+   containing only a loopback address. `ActivationFailed` means the configured
+  policy could not be verified on the resolver path. A failed installation
+  attempts to undo changes it can still attribute to itself.
+5. `lease.restore()` attempts explicit cleanup. A `LeaseFailure` carries the
+   error and the remaining lease for retry. Dropping a lease attempts cleanup
+   once. `abandon()` gives up durable claims and may leave persistent DNS changes
+   in place. Session keys always close. Use `abandon_journal` only after an
+   independent decision to leave the current state untouched.
 
-Unsafe operations require explicit safety justification.
+`ConflictPolicy::Cooperative` is the default. It reports contested state and
+lets the caller request replanning with `refresh()`. `Enforce` subscribes while
+leases are active and can rebase shared settings on stable external changes.
+It refuses to take over a foreign source or rule. `observation_health()` and
+`pending_reconciliation()` expose interruptions and queued work. A public
+`watch` is independent. Keep callbacks short and hand events to another thread.
+The subscription stops on drop. Check `is_active()` after an interruption.
 
-DNS configuration alone is not a DNS leak-prevention mechanism. Applications that require enforced traffic isolation must separately control routing and firewall policy.
+Durable state defaults to `/var/lib/osdns` on Linux and BSD,
+`/Library/Application Support/osdns` on macOS and `ProgramData\osdns` on
+Windows. Custom journal paths do not change machine-wide resource locks.
+Insecure storage is rejected. Some native APIs offer only a check followed by
+an unconditional write. An identical external rewrite may be indistinguishable
+on those APIs. See the capability fields for binding and mutation guarantees.
 
-## License
+**Upgrading from 0.3 or earlier** requires resolving existing claims with the
+version that wrote them before switching binaries. Stop old agents, release
+active leases and run their recovery path. Version 0.4 accepts schema 5 only.
+It preserves incompatible journals and refuses to use them as ownership proof.
 
-Licensed under either of:
+## Development
 
-- Apache License, Version 2.0
-- MIT License
+Install [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/)
+0.9.145 or newer. Run `cargo nextest run --workspace --locked` for routine
+tests. Append `--all-features` to include optional features. Run
+`cargo test --doc --workspace --locked` separately for the rustdoc examples.
 
-at your option.
+Privileged DNS tests require isolated guests or namespaces. See the
+[architecture and upstream findings](docs/architecture.md),
+[validation and lab guide](docs/validation.md) and [changelog](CHANGELOG.md).
+
+Licensed under either [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE) at
+your option.

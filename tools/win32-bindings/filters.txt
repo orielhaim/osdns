@@ -19,6 +19,7 @@ GAA_FLAG_SKIP_DNS_SERVER
 IfOperStatusUp
 
 NotifyIpInterfaceChange
+NotifyRouteChange2
 CancelMibChangeNotify2
 ConvertInterfaceLuidToGuid
 MIB_IPINTERFACE_ROW
@@ -58,6 +59,7 @@ KEY_WRITE
 DELETE
 KEY_WOW64_64KEY
 RegEnumKeyExW
+RegQueryInfoKeyW
 ERROR_NO_MORE_ITEMS
 GetIpForwardTable2
 FreeMibTable

@@ -8,4 +8,5 @@ examine_globs = [
 ]
 exclude_globs = ["src/platform/windows/ffi/**"]
 all_features = true
+test_tool = "nextest"
 additional_cargo_args = ["--locked"]

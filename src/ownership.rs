@@ -1,10 +1,10 @@
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,17 +13,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::error::{ConflictReason, Error, Result};
 use crate::fsutil::{ensure_private_dir, private_error};
 
-/// The current locking and mutation target for one OS DNS resource.
-///
-/// Examples: `linux:resolved:ifindex:7`, `windows:interface:<guid>`,
-/// `macos:resolver:<domain>`. Resource ids are the unit of ownership: every
-/// mutation holds an exclusive inter-process lock on its resource id, journals
-/// are keyed by it. It is not necessarily a durable native-incarnation
-/// identity: interface indices, names, and similar selectors can be reused.
-/// Ids are lowercase `:`-separated segments. Backend selectors impose their
-/// native length limits; filesystem names use a bounded label and full hash.
-/// Obtain them from [`Lease::resources`](crate::Lease::resources) or [`RecoveryOutcome`](crate::RecoveryOutcome);
-/// parse with `"<id>".parse::<ResourceId>()`.
+/// A native target such as `linux:link:ifindex:7`. Persistent targets have
+/// an inter-process lock and a journal. Native sessions manage their own keys.
+/// A resource ID denotes a selector whose underlying object can be replaced.
+/// Backends check native identity separately. IDs use lowercase ASCII segments
+/// separated by colons and a bounded label plus a stable hash for filenames.
+/// Obtain IDs from [`crate::Lease::resources`] or [`crate::RecoveryOutcome`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResourceId(Arc<str>);
 
@@ -34,7 +29,7 @@ impl ResourceId {
         Ok(Self(value.into()))
     }
 
-    /// The canonical string form, e.g. `linux:resolved:ifindex:7`.
+    /// The canonical string form, e.g. `linux:link:ifindex:7`.
     ///
     /// Suitable as a current-process map key or for logging. Backend-specific
     /// lifetime rules determine whether it remains meaningful after restart.
@@ -121,31 +116,14 @@ const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// match, independent of journal storage configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RegistryKey {
-    namespace: String,
+    namespace: Arc<str>,
     resource: ResourceId,
 }
 
 /// Namespace for real operating-system resources: globally authoritative.
 pub(crate) const GLOBAL_LOCK_NAMESPACE: &str = "osdns:global-os";
 
-fn registry() -> MutexGuard<'static, Option<HashSet<RegistryKey>>> {
-    static REGISTRY: Mutex<Option<HashSet<RegistryKey>>> = Mutex::new(None);
-    REGISTRY.lock()
-}
-
-fn registry_contains(key: &RegistryKey) -> bool {
-    registry().as_ref().is_some_and(|set| set.contains(key))
-}
-
-fn registry_insert(key: RegistryKey) {
-    registry().get_or_insert_with(HashSet::new).insert(key);
-}
-
-fn registry_remove(key: &RegistryKey) {
-    if let Some(set) = registry().as_mut() {
-        set.remove(key);
-    }
-}
+static HELD: LazyLock<Mutex<HashSet<RegistryKey>>> = LazyLock::new(Mutex::default);
 
 /// Exclusive inter-process locks over DNS resources. The lock directory is
 /// independent of journal storage, so managers with different state
@@ -154,7 +132,7 @@ fn registry_remove(key: &RegistryKey) {
 pub(crate) struct ResourceLockManager {
     lock_dir: PathBuf,
     lock_timeout: Duration,
-    namespace: String,
+    namespace: Arc<str>,
     directory: OnceLock<private_fs::PrivateDir>,
 }
 
@@ -166,7 +144,7 @@ impl ResourceLockManager {
     pub(crate) fn with_namespace(
         lock_dir: PathBuf,
         lock_timeout: Duration,
-        namespace: impl Into<String>,
+        namespace: impl Into<Arc<str>>,
     ) -> Self {
         Self {
             lock_dir,
@@ -185,77 +163,65 @@ impl ResourceLockManager {
     }
 
     pub(crate) fn acquire(&self, resource: &ResourceId) -> Result<ResourceLock> {
-        // Lazy so read-only manager use never requires lock-directory
-        // privileges; the first mutation creates it instead.
-        self.ensure_dir()?;
-        let key = RegistryKey {
-            namespace: self.namespace.clone(),
+        self.lock(resource, true)?.ok_or_else(|| Error::Conflict {
             resource: resource.clone(),
-        };
-        let file = self.open_lock_file(resource)?;
-        let deadline = Instant::now() + self.lock_timeout;
-        loop {
-            if registry_contains(&key) {
-                return Err(Error::Conflict {
-                    resource: resource.clone(),
-                    reason: ConflictReason::AlreadyLeasedInProcess,
-                });
-            }
-            match file.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    if Instant::now() >= deadline {
-                        return Err(Error::Timeout {
-                            resource: resource.clone(),
-                            operation: "acquiring the resource lock".to_string(),
-                        });
-                    }
-                    thread::sleep(LOCK_POLL_INTERVAL);
-                }
-                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-            }
-        }
-        registry_insert(key.clone());
-        Ok(ResourceLock { _file: file, key })
+            reason: ConflictReason::AlreadyLeasedInProcess,
+        })
     }
 
-    /// Acquires exclusive locks over every resource, in sorted order so that
-    /// multi-resource leases can never deadlock with each other. On failure
-    /// all already-acquired locks are released.
+    /// Sort the set before taking locks. A failed collection drops every
+    /// guard already acquired in this call.
     pub(crate) fn acquire_all(&self, resources: &[ResourceId]) -> Result<Vec<ResourceLock>> {
-        let mut sorted: Vec<&ResourceId> = resources.iter().collect();
-        sorted.sort();
+        let mut sorted: Vec<_> = resources.iter().collect();
+        sorted.sort_unstable();
         sorted.dedup();
-        let mut locks = Vec::with_capacity(sorted.len());
-        for resource in sorted {
-            match self.acquire(resource) {
-                Ok(lock) => locks.push(lock),
-                Err(error) => {
-                    drop(locks);
-                    return Err(error);
-                }
-            }
-        }
-        Ok(locks)
+        sorted.into_iter().map(|id| self.acquire(id)).collect()
     }
 
     pub(crate) fn try_acquire(&self, resource: &ResourceId) -> Result<Option<ResourceLock>> {
+        self.lock(resource, false)
+    }
+
+    fn lock(&self, resource: &ResourceId, wait: bool) -> Result<Option<ResourceLock>> {
         self.ensure_dir()?;
         let key = RegistryKey {
             namespace: self.namespace.clone(),
             resource: resource.clone(),
         };
-        if registry_contains(&key) {
-            return Ok(None);
-        }
         let file = self.open_lock_file(resource)?;
-        match file.try_lock() {
-            Ok(()) => {
-                registry_insert(key.clone());
-                Ok(Some(ResourceLock { _file: file, key }))
+        let start = Instant::now();
+        loop {
+            if HELD.lock().contains(&key) {
+                return Ok(None);
             }
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+            match file.try_lock() {
+                Ok(()) => {
+                    // Recheck atomically after taking the native lock. Managers
+                    // sharing a simulated OS may have different lock directories.
+                    if !HELD.lock().insert(key.clone()) {
+                        file.unlock()?;
+                        return Ok(None);
+                    }
+                    return Ok(Some(ResourceLock {
+                        file,
+                        key,
+                        #[cfg(unix)]
+                        pid: std::process::id(),
+                    }));
+                }
+                Err(std::fs::TryLockError::WouldBlock) if !wait => return Ok(None),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let remaining = self.lock_timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        return Err(Error::Timeout {
+                            resource: resource.clone(),
+                            operation: "acquiring the resource lock".into(),
+                        });
+                    }
+                    thread::sleep(LOCK_POLL_INTERVAL.min(remaining));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
         }
     }
 
@@ -300,7 +266,7 @@ impl ResourceLockManager {
         )))]
         {
             let _ = private;
-            return Err(Error::unsupported_platform());
+            Err(Error::unsupported_platform())
         }
         #[cfg(any(
             target_os = "linux",
@@ -316,8 +282,10 @@ impl ResourceLockManager {
 /// A held exclusive lock over one resource. Released on drop.
 #[derive(Debug)]
 pub(crate) struct ResourceLock {
-    _file: File,
+    file: File,
     key: RegistryKey,
+    #[cfg(unix)]
+    pid: u32,
 }
 
 impl ResourceLock {
@@ -328,13 +296,43 @@ impl ResourceLock {
 
 impl Drop for ResourceLock {
     fn drop(&mut self) {
-        registry_remove(&self.key);
+        // A concurrent fork may keep the open file description alive until
+        // exec. Closing our descriptor alone would delay flock release. An
+        // inherited guard must never unlock the parent's lease.
+        #[cfg(unix)]
+        if self.pid != std::process::id() {
+            return;
+        }
+        if let Err(_error) = self.file.unlock() {
+            osdns_warn!(resource = %self.key.resource, error = %_error, "resource unlock failed");
+        }
+        HELD.lock().remove(&self.key);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
+    #[test]
+    fn releasing_a_lock_is_independent_of_forked_descriptor_lifetime() {
+        let root = tempfile::tempdir().unwrap();
+        let locks = ResourceLockManager::new(root.path().join("locks"), Duration::from_secs(1));
+        let id = ResourceId::new("fake:fork-test").unwrap();
+        let held = locks.acquire(&id).unwrap();
+        // A simultaneous fork inherits a duplicate until the child's exec.
+        let inherited = held.file.try_clone().unwrap();
+        assert!(locks.try_acquire(&id).unwrap().is_none());
+        drop(held);
+        assert!(locks.try_acquire(&id).unwrap().is_some());
+        drop(inherited);
+    }
 
     #[test]
     fn slugs_and_hashes_are_collision_free() {

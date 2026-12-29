@@ -25,6 +25,7 @@ const CONFIG_OPTIONS_OVERRIDE: u32 = 0x8;
 const MARKER_PREFIX: &str = "osdns owner=";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct NrptRule {
     pub(crate) key: String,
     pub(crate) version: u32,
@@ -126,32 +127,168 @@ pub(crate) fn rules_from_plan(
         .collect()
 }
 
-pub(crate) fn write_rule(rule: &NrptRule, owner: &str, resource: &ResourceId) -> Result<()> {
-    validate_rule(rule, owner)?;
-    reject_foreign_rule(&rule.key, owner, resource)?;
-    let (dnskey, created) = create_rule_key(&rule.key)?;
-    if !created {
-        let marker = read_marker(&dnskey, resource)?;
-        verify_marker(&marker, owner, resource)?;
-        let before = read_rule_values(&dnskey, &rule.key, marker)?;
-        validate_rule(&before, owner)?;
-        return write_rule_values(&dnskey, rule, Some(&before));
-    }
-    match write_rule_values(&dnskey, rule, None) {
-        Ok(()) => Ok(()),
-        Err(primary) => match delete_created_key(&dnskey) {
-            Ok(()) => Err(primary),
-            Err(error) => Err(Error::TransactionFailed {
-                primary: Box::new(primary),
-                cleanup: vec![error],
-            }),
-        },
+/// The marker and namespace key identify the policy. A registry write stamp
+/// catches changes that restore the original bytes when the timestamp advances.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ObservedRule {
+    pub(crate) rule: NrptRule,
+    pub(crate) written: u64,
+}
+
+fn shape(key: &Key) -> Result<(u32, u32, u64)> {
+    use std::ptr::null_mut;
+    let mut subkeys = 0;
+    let mut values = 0;
+    let mut stamp = ffi::FILETIME::default();
+    // SAFETY: The key is open for reading. The three output pointers are
+    // distinct writable locals. All unused output pointers are optional.
+    let status = unsafe {
+        ffi::RegQueryInfoKeyW(
+            key.as_raw().cast(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut subkeys,
+            null_mut(),
+            null_mut(),
+            &mut values,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut stamp,
+        )
+    };
+    super::error::check_status(status, "NRPT read key metadata")?;
+    Ok((
+        subkeys,
+        values,
+        (u64::from(stamp.dwHighDateTime) << 32) | u64::from(stamp.dwLowDateTime),
+    ))
+}
+
+fn changed(resource: &ResourceId) -> Error {
+    Error::ExternalModification {
+        resource: resource.clone(),
+        detail: "NRPT values, ownership or write time changed".into(),
     }
 }
 
-fn delete_created_key(key: &Key) -> Result<()> {
+fn observe(key: &Key, name: &str, owner: &str, resource: &ResourceId) -> Result<ObservedRule> {
+    let before = shape(key)?;
+    let comment = read_marker(key, resource)?;
+    verify_marker(&comment, owner, resource)?;
+    if before.0 != 0 || before.1 != 6 {
+        return Err(changed(resource));
+    }
+    let rule = read_rule_values(key, name, comment)?;
+    validate_rule(&rule, owner).map_err(|_| changed(resource))?;
+    if shape(key)? != before {
+        return Err(changed(resource));
+    }
+    Ok(ObservedRule {
+        rule,
+        written: before.2,
+    })
+}
+
+/// All reads, updates and deletion use the same object handle. Never reopen
+/// a checked name for deletion or recursively delete a subtree.
+pub(super) fn change(
+    name: &str,
+    owner: &str,
+    resource: &ResourceId,
+    expected: Option<&ObservedRule>,
+    desired: Option<&NrptRule>,
+) -> Result<Option<ObservedRule>> {
+    if let Some(rule) = desired {
+        validate_rule(rule, owner)?;
+        if rule.key != name {
+            return Err(Error::JournalCorrupt("wrong NRPT target".into()));
+        }
+    }
+    let key = if let Some(expected) = expected {
+        let base =
+            open_nrpt_base(true).map_err(|error| map_error(error, "NRPT open for change"))?;
+        let key = base
+            .options()
+            .access((ffi::KEY_READ | ffi::KEY_WRITE | ffi::DELETE) as u32)
+            .wow64_64()
+            .open(name)
+            .map_err(|error| {
+                if registry_not_found(&error) {
+                    changed(resource)
+                } else {
+                    map_error(error, "NRPT open existing rule")
+                }
+            })?;
+        if observe(&key, name, owner, resource)? != *expected {
+            return Err(changed(resource));
+        }
+        match desired {
+            None => {
+                delete_key(&key)?;
+                return Ok(None);
+            }
+            Some(rule) => write_rule_values(&key, rule, Some(&expected.rule))?,
+        }
+        key
+    } else {
+        let Some(rule) = desired else {
+            return Ok(None);
+        };
+        let (key, created) = create_rule_key(name)?;
+        if !created {
+            return Err(changed(resource));
+        }
+        if let Err(primary) = write_rule_values(&key, rule, None) {
+            // Even a new key may have been extended by another writer.
+            let cleanup = clean_partial(&key, rule, resource);
+            return Err(crate::transaction::transaction_error(
+                primary,
+                cleanup.err().into_iter().collect(),
+            ));
+        }
+        key
+    };
+    // The write has happened. A conflicting read here is no longer a
+    // preflight rejection and must retain recovery evidence.
+    let uncertain = |error: Error| Error::IndeterminateMutation {
+        backend: BackendKind::WindowsIpHelper,
+        message: format!("NRPT rule {name} changed during verification ({error})"),
+    };
+    let actual = observe(&key, name, owner, resource).map_err(uncertain)?;
+    if Some(&actual.rule) != desired {
+        return Err(uncertain(changed(resource)));
+    }
+    Ok(Some(actual))
+}
+
+fn clean_partial(key: &Key, rule: &NrptRule, resource: &ResourceId) -> Result<()> {
+    let metadata = shape(key)?;
+    if metadata.0 != 0 || metadata.1 > 6 {
+        return Err(changed(resource));
+    }
+    // Creation always writes in this order. Require exactly that prefix.
+    let count = metadata.1;
+    if (count >= 1 && key.get_string("Comment").ok().as_ref() != Some(&rule.comment))
+        || (count >= 2 && key.get_u32("Version").ok() != Some(rule.version))
+        || (count >= 3 && key.get_multi_string("Name").ok().as_ref() != Some(&rule.namespaces))
+        || (count >= 4
+            && key.get_string("GenericDNSServers").ok()
+                != Some(super::join_addresses(&rule.servers, ';')))
+        || (count >= 5 && key.get_string("DisplayName").ok().as_ref() != Some(&rule.display_name))
+        || (count == 6 && key.get_u32("ConfigOptions").ok() != Some(rule.config_options))
+        || shape(key)? != metadata
+    {
+        return Err(changed(resource));
+    }
+    delete_key(key)
+}
+
+fn delete_key(key: &Key) -> Result<()> {
     windows_link::link!("ntdll.dll" "system" fn NtDeleteKey(key: ffi::HANDLE) -> ffi::NTSTATUS);
-    // SAFETY: this handle refers to the exact newly created object and carries DELETE.
+    // SAFETY: this handle refers to the exact verified object and carries DELETE.
     windows_result::NTSTATUS(unsafe { NtDeleteKey(key.as_raw()) })
         .ok()
         .map_err(|error| map_error(error, "NtDeleteKey"))
@@ -224,58 +361,13 @@ fn write_rule_values_with(
     Ok(())
 }
 
-pub(crate) fn delete_rule(key: &str, owner: &str, resource: &ResourceId) -> Result<()> {
-    reject_foreign_rule(key, owner, resource)?;
-    let base = match open_nrpt_base(true) {
-        Ok(base) => base,
-        Err(error) if registry_not_found(&error) => return Ok(()),
-        Err(error) => return Err(map_error(error, "NRPT open for delete")),
-    };
-    match base.remove_tree(key) {
-        Ok(()) => Ok(()),
-        Err(error) if registry_not_found(&error) => Ok(()),
-        Err(error) => Err(map_error(error, "NRPT delete")),
-    }
-}
-
-pub(crate) fn read_owned_rule_by_key(
-    key: &str,
-    owner: &str,
-    resource: &ResourceId,
-) -> Result<Option<NrptRule>> {
-    let base = match open_nrpt_base(false) {
-        Ok(base) => base,
-        Err(error) if registry_not_found(&error) => return Ok(None),
-        Err(error) => return Err(map_error(error, "NRPT open")),
-    };
-    let rule_key = match base.open(key) {
-        Ok(rule_key) => rule_key,
+pub(super) fn read(name: &str, owner: &str, resource: &ResourceId) -> Result<Option<ObservedRule>> {
+    let key = match open_nrpt_base(false).and_then(|base| base.open(name)) {
+        Ok(key) => key,
         Err(error) if registry_not_found(&error) => return Ok(None),
         Err(error) => return Err(map_error(error, "NRPT open rule")),
     };
-    let comment = read_marker(&rule_key, resource)?;
-    verify_marker(&comment, owner, resource)?;
-    let rule = read_rule_values(&rule_key, key, comment)?;
-    validate_rule(&rule, owner).map_err(|error| Error::ExternalModification {
-        resource: resource.clone(),
-        detail: error.to_string(),
-    })?;
-    Ok(Some(rule))
-}
-
-fn reject_foreign_rule(key: &str, owner: &str, resource: &ResourceId) -> Result<()> {
-    let base = match open_nrpt_base(false) {
-        Ok(base) => base,
-        Err(error) if registry_not_found(&error) => return Ok(()),
-        Err(error) => return Err(map_error(error, "NRPT open")),
-    };
-    let rule_key = match base.open(key) {
-        Ok(rule_key) => rule_key,
-        Err(error) if registry_not_found(&error) => return Ok(()),
-        Err(error) => return Err(map_error(error, "NRPT open rule")),
-    };
-    let marker = read_marker(&rule_key, resource)?;
-    verify_marker(&marker, owner, resource)
+    observe(&key, name, owner, resource).map(Some)
 }
 
 fn read_marker(rule_key: &Key, resource: &ResourceId) -> Result<String> {
@@ -386,6 +478,7 @@ mod tests {
                 .map(|s| DnsSuffix::parse(s).unwrap())
                 .collect(),
             default_route: None,
+            ..Default::default()
         }
     }
 
@@ -411,7 +504,7 @@ mod tests {
         base.rename("original", "retained").unwrap();
         let replacement = base.create("original").unwrap();
         replacement.set_string("Comment", "foreign").unwrap();
-        delete_created_key(&created).unwrap();
+        delete_key(&created).unwrap();
         drop(created);
         assert!(registry_not_found(&base.open("retained").unwrap_err()));
         assert_eq!(replacement.get_string("Comment").unwrap(), "foreign");
@@ -649,6 +742,27 @@ mod tests {
             rule
         );
         drop(key);
+        CURRENT_USER.remove_tree(&path).unwrap();
+    }
+    #[test]
+    fn foreign_values_and_subkeys_block_cleanup_even_with_an_owner_marker() {
+        let path = format!(r"Software\osdns-test-{}", uuid::Uuid::new_v4());
+        let base = CURRENT_USER.create(&path).unwrap();
+        let rule = rules_from_plan(&plan(&["127.0.0.1"], &["matrix.test"]), "io.test").remove(0);
+        let id = ResourceId::new(format!("windows:nrpt:{}", rule.key)).unwrap();
+        let (key, created) = create_child_key(&base, &rule.key).unwrap();
+        assert!(created);
+        write_rule_values(&key, &rule, None).unwrap();
+        let before = observe(&key, &rule.key, "io.test", &id).unwrap();
+        assert_eq!(before.rule, rule);
+        key.set_string("OtherApplication", "preserve").unwrap();
+        assert!(observe(&key, &rule.key, "io.test", &id).is_err());
+        assert!(clean_partial(&key, &rule, &id).is_err());
+        key.remove_value("OtherApplication").unwrap();
+        let child = key.create("OtherApplication").unwrap();
+        assert!(observe(&key, &rule.key, "io.test", &id).is_err());
+        assert!(clean_partial(&key, &rule, &id).is_err());
+        drop((child, key, base));
         CURRENT_USER.remove_tree(&path).unwrap();
     }
 }

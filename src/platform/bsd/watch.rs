@@ -1,146 +1,248 @@
-use std::collections::HashSet;
+//! kqueue file filters follow vnodes. Keep a parent filter for replacements
+//! and attach a fresh filter to each matching file after a directory change.
+//! The queue, file descriptors and cancellation pipe belong to one worker.
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use notify::event::ModifyKind;
-use notify::{
-    Config, EventKind, EventKindMask, PathOp, RecommendedWatcher, RecursiveMode, WatchPathConfig,
-    Watcher,
-};
-use parking_lot::Mutex;
+use nix::errno::Errno;
+use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
+use rustix::fs::{Mode, OFlags};
+use rustix::pipe::{PipeFlags, pipe_with};
 
-use crate::capability::BackendKind;
-use crate::error::{Error, Result};
-use crate::ownership::ResourceId;
 use crate::platform::unix::ResourceMapper;
-use crate::watch::{DnsEvent, WatchCallback, WatchHandle, WatchWorker};
+use crate::watch::WatchWorker;
+use crate::{BackendKind, DnsEvent, Error, ResourceId, Result, WatchCallback, WatchHandle};
+
+struct Tracked {
+    file: File,
+    identity: (u64, u64),
+    resource: ResourceId,
+}
+
+struct Directory {
+    path: PathBuf,
+    file: Option<File>,
+    children: HashMap<PathBuf, Tracked>,
+}
+
+fn subscribe(queue: &Kqueue, path: &Path, slot: usize, directory: bool) -> io::Result<File> {
+    let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    if directory {
+        flags |= OFlags::DIRECTORY;
+    }
+    let file: File = rustix::fs::open(path, flags, Mode::empty())?.into();
+    let event = KEvent::new(
+        file.as_raw_fd() as usize,
+        EventFilter::EVFILT_VNODE,
+        EvFlags::EV_ADD | EvFlags::EV_CLEAR,
+        FilterFlag::NOTE_WRITE
+            | FilterFlag::NOTE_ATTRIB
+            | FilterFlag::NOTE_DELETE
+            | FilterFlag::NOTE_RENAME
+            | FilterFlag::NOTE_REVOKE,
+        0,
+        slot as isize,
+    );
+    queue.kevent(&[event], &mut [], None)?;
+    Ok(file)
+}
+
+impl Directory {
+    fn refresh(
+        &mut self,
+        queue: &Kqueue,
+        slot: usize,
+        mapper: &ResourceMapper,
+        notify: Option<&WatchCallback>,
+    ) -> io::Result<()> {
+        if self.file.is_none() {
+            match subscribe(queue, &self.path, slot, true) {
+                Ok(file) => self.file = Some(file),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        let mut old = std::mem::take(&mut self.children);
+        for entry in fs::read_dir(&self.path)? {
+            let path = entry?.path();
+            let Some(resource) = mapper(&path) else {
+                continue;
+            };
+            let metadata = match fs::metadata(&path) {
+                Ok(m) if m.is_file() => m,
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if let Some(tracked) = old.remove(&path)
+                && tracked.identity == (metadata.dev(), metadata.ino())
+            {
+                self.children.insert(path, tracked);
+                continue;
+            }
+            let file = match subscribe(queue, &path, slot, false) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if let Some(send) = notify {
+                        send(&DnsEvent::ResourceRemoved { resource });
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let metadata = file.metadata()?;
+            let identity = (metadata.dev(), metadata.ino());
+            if let Some(send) = notify {
+                send(&DnsEvent::ResourceChanged {
+                    resource: resource.clone(),
+                });
+            }
+            self.children.insert(
+                path,
+                Tracked {
+                    file,
+                    identity,
+                    resource,
+                },
+            );
+        }
+        if let Some(send) = notify {
+            for tracked in old.into_values() {
+                send(&DnsEvent::ResourceRemoved {
+                    resource: tracked.resource,
+                });
+            }
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn watch_directories(
     kind: BackendKind,
     paths: &[PathBuf],
-    initial_resources: Vec<ResourceId>,
     mapper: ResourceMapper,
     callback: WatchCallback,
 ) -> Result<WatchHandle> {
-    let mut roots = Vec::new();
-    for path in paths {
-        match path.canonicalize() {
-            Ok(path) => roots.push(path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    roots.sort_unstable();
-    roots.dedup();
-    if roots.is_empty() {
-        return Err(Error::platform(
-            kind,
-            "cannot create a watcher without an existing path",
-        ));
-    }
+    let queue = Kqueue::new().map_err(io::Error::from)?;
+    rustix::io::fcntl_setfd(&queue, rustix::io::FdFlags::CLOEXEC).map_err(io::Error::from)?;
+    let (read, write) =
+        pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).map_err(io::Error::from)?;
+    let cancel = KEvent::new(
+        read.as_raw_fd() as usize,
+        EventFilter::EVFILT_READ,
+        EvFlags::EV_ADD,
+        FilterFlag::empty(),
+        0,
+        -1,
+    );
+    queue
+        .kevent(&[cancel], &mut [], None)
+        .map_err(io::Error::from)?;
 
-    let mut known: HashSet<_> = initial_resources.into_iter().collect();
-    for root in &roots {
-        if root.is_file() {
-            known.extend(mapper(root));
-        } else {
-            known.extend(scan_directory(root, &mapper)?);
-        }
-    }
-    let config = WatchPathConfig::new(RecursiveMode::NonRecursive);
-    let operations = roots
+    let mut dirs: Vec<_> = paths
         .iter()
-        .enumerate()
-        .map(|(index, root)| {
-            PathOp::Watch(root.clone(), config.clone().with_user_data(index as u64))
+        .map(|path| Directory {
+            path: path.clone(),
+            file: None,
+            children: HashMap::new(),
         })
         .collect();
+    for (slot, dir) in dirs.iter_mut().enumerate() {
+        dir.refresh(&queue, slot, &mapper, None)?;
+    }
+    if dirs.is_empty()
+        || dirs.iter().any(|d| {
+            d.file.is_none() && !paths.iter().any(|p| Some(p.as_path()) == d.path.parent())
+        })
+    {
+        return Err(Error::platform(kind, "missing resolver watch directory"));
+    }
 
     let flag = Arc::new(AtomicBool::new(false));
-    let handler_flag = Arc::clone(&flag);
-    let delivery = Arc::new(Mutex::new(()));
-    let handler_delivery = Arc::clone(&delivery);
-    let lifetime = WatchWorker(Arc::clone(&flag));
-    let mut watcher = RecommendedWatcher::new(
-        move |result: notify::Result<notify::Event>| {
-            let _lifetime = &lifetime;
-            let _delivery = handler_delivery.lock();
-            if handler_flag.load(Ordering::Acquire) {
-                return;
-            }
-            let Ok(event) = result else {
-                handler_flag.store(true, Ordering::Release);
-                for resource in &known {
-                    callback(&DnsEvent::ResourceChanged {
-                        resource: resource.clone(),
-                    });
-                }
-                return;
-            };
-            if event.need_rescan() {
-                handler_flag.store(true, Ordering::Release);
-                return;
-            }
-            let Some(root) = event
-                .user_data()
-                .and_then(|index| roots.get(index as usize))
-            else {
-                handler_flag.store(true, Ordering::Release);
-                return;
-            };
-            let removed = event.kind.is_remove();
-            if (removed || matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))))
-                && event.paths.contains(root)
-            {
-                handler_flag.store(true, Ordering::Release);
-                return;
-            }
-            for path in event.paths {
-                if &path == root && path.is_dir() {
-                    let Ok(resources) = scan_directory(root, &mapper) else {
-                        handler_flag.store(true, Ordering::Release);
+    let stopped = flag.clone();
+    let worker = std::thread::Builder::new()
+        .name("osdns-kqueue".into())
+        .spawn(move || {
+            let _lifetime = WatchWorker(stopped.clone());
+            let _read = read;
+            let mut events = [cancel; 32];
+            'watch: while !stopped.load(Ordering::Acquire) {
+                let count = match queue.kevent(&[], &mut events, None) {
+                    Ok(n) => n,
+                    Err(Errno::EINTR) => continue,
+                    Err(_) => break,
+                };
+                for event in &events[..count] {
+                    if stopped.load(Ordering::Acquire) || event.udata() < 0 {
                         return;
-                    };
-                    for resource in resources {
-                        known.insert(resource.clone());
-                        callback(&DnsEvent::ResourceChanged { resource });
                     }
-                } else if let Some(resource) = mapper(&path) {
-                    known.insert(resource.clone());
-                    let event = if removed {
-                        DnsEvent::ResourceRemoved { resource }
+                    if event.flags().contains(EvFlags::EV_ERROR)
+                        || event.fflags().contains(FilterFlag::NOTE_REVOKE)
+                    {
+                        break 'watch;
+                    }
+                    let slot = event.udata() as usize;
+                    let dir = &mut dirs[slot];
+                    let flags = event.fflags();
+                    let removed =
+                        flags.intersects(FilterFlag::NOTE_RENAME | FilterFlag::NOTE_DELETE);
+                    if dir
+                        .file
+                        .as_ref()
+                        .is_some_and(|f| f.as_raw_fd() as usize == event.ident())
+                    {
+                        if removed {
+                            break 'watch;
+                        }
                     } else {
-                        DnsEvent::ResourceChanged { resource }
-                    };
-                    callback(&event);
+                        // kqueue can combine a write with a rename. Refresh
+                        // alone sees no change if the same vnode moved back.
+                        if flags.intersects(FilterFlag::NOTE_WRITE | FilterFlag::NOTE_ATTRIB)
+                            && let Some(child) = dir
+                                .children
+                                .values()
+                                .find(|f| f.file.as_raw_fd() as usize == event.ident())
+                        {
+                            callback(&DnsEvent::ResourceChanged {
+                                resource: child.resource.clone(),
+                            });
+                        }
+                        if !removed {
+                            continue;
+                        }
+                    }
+                    if dir.refresh(&queue, slot, &mapper, Some(&callback)).is_err() {
+                        break 'watch;
+                    }
+                    // Openresolv creates its marker directories on demand.
+                    for (slot, missing) in dirs
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(_, d)| d.file.is_none())
+                    {
+                        if missing
+                            .refresh(&queue, slot, &mapper, Some(&callback))
+                            .is_err()
+                        {
+                            break 'watch;
+                        }
+                    }
                 }
             }
-        },
-        Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE),
-    )
-    .map_err(|error| {
-        Error::platform(kind, format_args!("cannot create notify watcher: {error}"))
-    })?;
-    watcher.update_paths(operations).map_err(|error| {
-        Error::platform(
-            kind,
-            format_args!("cannot register notify watches: {error}"),
-        )
-    })?;
+            if !stopped.swap(true, Ordering::AcqRel) {
+                callback(&DnsEvent::EffectiveConfigurationChanged);
+            }
+        })?;
     Ok(WatchHandle::new(flag, move || {
-        drop(watcher);
-        // notify's kqueue worker is detached; drain its in-flight callback.
-        let _delivery = delivery.lock();
+        drop(write); // EOF wakes kevent, including an in-flight registration.
+        let _ = worker.join();
     }))
-}
-
-fn scan_directory(path: &Path, mapper: &ResourceMapper) -> Result<HashSet<ResourceId>> {
-    let mut resources = HashSet::new();
-    for entry in std::fs::read_dir(path)? {
-        resources.extend(mapper(&entry?.path()));
-    }
-    Ok(resources)
 }
 
 #[cfg(test)]
@@ -150,36 +252,55 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn native_stop_waits_for_an_in_flight_callback() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("watched");
-        let resource = ResourceId::new("freebsd:resolv-conf").unwrap();
-        let mapper: ResourceMapper = Arc::new(move |_| Some(resource.clone()));
-        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
-        let release_rx = Mutex::new(release_rx);
-        let callback: WatchCallback = Arc::new(move |_| {
-            let _ = entered_tx.try_send(());
-            let _ = release_rx.lock().recv();
+    fn a_write_while_renamed_is_reported_when_the_same_vnode_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let trigger = dir.path().join("trigger");
+        let target = dir.path().join("target");
+        let moved = dir.path().join("moved");
+        fs::write(&trigger, "start").unwrap();
+        fs::write(&target, "old").unwrap();
+        let mapper: ResourceMapper = Arc::new(|path| {
+            let name = path.file_name()?.to_str()?;
+            matches!(name, "trigger" | "target")
+                .then(|| ResourceId::new(format!("test:{name}")).unwrap())
         });
+
+        // Hold the kqueue reader in an unrelated callback so the kernel can
+        // coalesce rename and write before the next event batch is read.
+        let (entered, paused) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let wait = parking_lot::Mutex::new(Some(wait));
+        let (changed, observed) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
         let handle = watch_directories(
             BackendKind::ResolvConfFile,
-            &[directory.path().to_path_buf()],
-            Vec::new(),
+            &[dir.path().to_owned()],
             mapper,
-            callback,
+            Arc::new(move |event| {
+                if let DnsEvent::ResourceChanged { resource } = event {
+                    if resource.as_str() == "test:trigger" {
+                        if let Some(wait) = wait.lock().take() {
+                            let _ = entered.send(());
+                            let _ = wait.recv_timeout(timeout);
+                        }
+                    } else {
+                        let _ = changed.send(resource.clone());
+                    }
+                }
+            }),
         )
         .unwrap();
-        std::fs::write(path, b"changed").unwrap();
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let (stopped_tx, stopped_rx) = mpsc::sync_channel(1);
-        let stop = std::thread::spawn(move || {
-            handle.stop();
-            stopped_tx.send(()).unwrap();
-        });
-        assert!(stopped_rx.recv_timeout(Duration::from_millis(50)).is_err());
-        release_tx.send(()).unwrap();
-        stopped_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        stop.join().unwrap();
+        fs::write(&trigger, "pause").unwrap();
+        paused.recv_timeout(timeout).unwrap();
+        fs::rename(&target, &moved).unwrap();
+        fs::write(&moved, "changed").unwrap();
+        fs::rename(&moved, &target).unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(
+            observed.recv_timeout(timeout).unwrap().as_str(),
+            "test:target"
+        );
+        assert!(handle.is_active());
+        handle.stop();
     }
 }

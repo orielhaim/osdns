@@ -16,7 +16,6 @@ use crate::interface::InterfaceInfo;
 use crate::normalize::NormalizedConfig;
 use crate::ownership::ResourceId;
 use crate::platform::bsd;
-use crate::platform::unix::WatchDirectory;
 use crate::platform::unix::detect::{self, ResolvConfState};
 use crate::platform::unix::direct::{
     DirectFileMetadata, DirectPolicy, DirectResolvConf, FileOwner, FileTime,
@@ -29,7 +28,7 @@ struct BsdDirectPolicy {
 impl BsdDirectPolicy {
     fn new() -> Self {
         Self {
-            resource: ResourceId::new(format!("{}:resolv-conf", bsd::resource_prefix()))
+            resource: ResourceId::new(format!("{}:resolv-conf", std::env::consts::OS))
                 .expect("valid resource"),
         }
     }
@@ -37,6 +36,9 @@ impl BsdDirectPolicy {
 
 impl DirectPolicy for BsdDirectPolicy {
     fn check_usable(&self, path: &Path) -> Result<()> {
+        if path == Path::new(detect::RESOLV_CONF_PATH) {
+            detect::allow_direct()?;
+        }
         match detect::classify(path) {
             ResolvConfState::Missing => Ok(()),
             ResolvConfState::Unmanaged => self.reject_protected_metadata(path),
@@ -92,7 +94,7 @@ impl DirectPolicy for BsdDirectPolicy {
         metadata: Option<&DirectFileMetadata>,
         restore_modified_time: bool,
         verify_expected: &dyn Fn() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<std::fs::File> {
         if restore_modified_time
             && metadata.is_none_or(|metadata| {
                 metadata.owner.is_none()
@@ -122,9 +124,10 @@ impl DirectPolicy for BsdDirectPolicy {
         let committed_file = file.as_file().try_clone()?;
         verify_expected()?;
         file.commit()?;
-        clear_file_flags(&committed_file)?;
+        // Only the staging file may have its flags cleared. Preserve any
+        // external change made to the published object, even during commit.
         self.reject_protected_file(&committed_file)?;
-        Ok(())
+        Ok(committed_file)
     }
 
     fn metadata_equivalent(
@@ -154,10 +157,6 @@ impl DirectPolicy for BsdDirectPolicy {
 
     fn list_interfaces(&self) -> Result<Vec<InterfaceInfo>> {
         bsd::list_interfaces()
-    }
-
-    fn watch_directory(&self) -> WatchDirectory {
-        bsd::watch::watch_directories
     }
 
     fn validate_plan(&self, plan: &NormalizedConfig) -> Result<()> {

@@ -60,9 +60,11 @@ fn inconsistent_record_claims_fail_before_native_mutation(#[case] corruption: &s
         "backend" => record["backend"] = json!("systemd-resolved"),
         "identity_backend" => {
             record["identity"]["backend"] = json!("windows-ip-helper");
-            record["identity"]["data"] = json!(null);
+            record["identity"]["data"] = json!("untracked");
         }
-        "identity_data" => record["identity"]["data"] = json!({ "incarnation": "not-a-number" }),
+        "identity_data" => {
+            record["identity"]["data"]["fake"] = json!({ "incarnation": "not-a-number" })
+        }
         _ => unreachable!(),
     }
     if !matches!(corruption, "filename" | "duplicate") {
@@ -116,6 +118,38 @@ fn oversized_record_is_rejected_before_parsing_or_mutation() {
     );
 }
 
+#[rstest]
+#[case(osdns::BackendKind::Openresolv)]
+#[case(osdns::BackendKind::DebianResolvconf)]
+fn shared_resolvconf_payload_requires_the_recorded_backend(#[case] backend: osdns::BackendKind) {
+    let owner = "io.osdns.test";
+    let key = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, owner.as_bytes());
+    let lease = uuid::Uuid::new_v4();
+    let resource = format!(
+        "{}:{backend}:tun0.osdns-{}-{}",
+        std::env::consts::OS,
+        key.simple(),
+        lease.simple()
+    );
+    let mut record = json!({
+        "schema_version": 5, "owner": owner, "lease_id": lease, "phase": "Prepared",
+        "resource": resource, "backend": backend,
+        "identity": { "backend": backend, "resource": resource, "data": "untracked" },
+        "before": { "backend": backend, "resource": resource, "data": { "resolvconf": { "source": null } } },
+        "desired": { "preference": "Preferred", "nameservers": ["192.0.2.1"], "search_domains": [], "routing_domains": [] }
+    });
+    let decode = |record: &serde_json::Value| {
+        osdns::testing::decode_journal_for_fuzzing(&serde_json::to_vec(record).unwrap())
+    };
+    if backend.is_compiled() {
+        decode(&record).unwrap();
+        record["lease_id"] = json!(uuid::Uuid::new_v4());
+        assert!(matches!(decode(&record), Err(Error::JournalCorrupt(_))));
+    } else {
+        assert!(matches!(decode(&record), Err(Error::BackendNotCompiled(kind)) if kind == backend));
+    }
+}
+
 #[test]
 fn another_application_owner_cannot_recover_or_abandon_a_journal() {
     let fixture = new_fixture("journal-owner");
@@ -164,7 +198,7 @@ fn prepared_record_persisted_before_mutation() {
     injector.clear();
 
     let record = journal_record_json(&fixture.dir);
-    assert_eq!(record["schema_version"], 4);
+    assert_eq!(record["schema_version"], 5);
     assert_eq!(record["owner"], "io.osdns.test");
     assert_eq!(record["resource"], IFACE1);
     assert_eq!(record["backend"], "fake");
@@ -181,7 +215,7 @@ fn applied_record_persisted_after_verification() {
     let record = journal_record_json(&fixture.dir);
     assert_eq!(record["phase"], "Applied");
     assert_eq!(
-        record["applied"]["data"]["state"]["Configured"]["nameservers"][0],
+        record["applied"]["data"]["fake"]["state"]["Configured"]["nameservers"][0],
         "1.1.1.1"
     );
     lease.restore().unwrap();
@@ -240,7 +274,7 @@ fn unknown_schema_fails_closed() {
         err,
         Error::UnsupportedJournalVersion {
             found: 99,
-            supported: 4,
+            supported: 5,
             ..
         }
     ));
@@ -252,6 +286,7 @@ fn unknown_schema_fails_closed() {
 }
 
 #[rstest]
+#[case(4, br#"{"schema_version":4,"phase":"Applied"}"#.as_slice())]
 #[case(1, include_bytes!("fixtures/journal-schema-1.json").as_slice())]
 #[case(3, include_bytes!("fixtures/journal-openresolv-0.2-applied.json").as_slice())]
 fn incompatible_published_schemas_are_retained_without_mutation(
@@ -262,7 +297,7 @@ fn incompatible_published_schemas_are_retained_without_mutation(
     let path = fixture.dir.join("journal").join("incompatible.json");
     write_journal(&path, bytes).unwrap();
     assert!(
-        matches!(fixture.manager.recover_stale(), Err(Error::UnsupportedJournalVersion { found, supported: 4, .. }) if found == version)
+        matches!(fixture.manager.recover_stale(), Err(Error::UnsupportedJournalVersion { found, supported: 5, .. }) if found == version)
     );
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
