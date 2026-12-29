@@ -363,6 +363,19 @@ resolv_conf_passthrough=YES
             "unbound"
         };
         if daemon == "dnsmasq" {
+            let competing = "competing.osdns-lab.example.net";
+            fs::write(
+                "/run/extra.conf",
+                format!("server=/{competing}/{}\n", other.address),
+            )
+            .unwrap();
+            command("/restart-dnsmasq", &["--conf-file=/run/extra.conf"], None);
+            expect(competing, &other, &[&vpn, &base], false);
+            assert!(!manager.capabilities().unwrap().split_dns.available());
+            assert!(manager.apply(&desired).is_err());
+            command("/restart-dnsmasq", &[], None);
+            expect(competing, &base, &[&vpn, &other], false);
+            assert!(manager.capabilities().unwrap().split_dns.available());
             let include = "/run/dnsmasq-forward.conf";
             let mut contents = fs::read_to_string(include).unwrap();
             contents.push_str("# changed since daemon startup\n");
@@ -789,15 +802,15 @@ fn delegated_dns() {
     );
     command("nmcli", &["connection", "up", "osdns-v6"], None);
     let secondary = DnsScope::Interface(osdns::InterfaceSelector::Name("osdns-v6".into()));
-    let disabled_stack = |scope: DnsScope, server: &Server| {
+    let servers_only = |scope: DnsScope, server: &Server| {
         DnsConfig::builder(scope)
             .nameserver(server.address)
             .build()
             .unwrap()
     };
     for request in [
-        disabled_stack(scope.clone(), &v6),
-        disabled_stack(secondary.clone(), &vpn),
+        servers_only(scope.clone(), &v6),
+        servers_only(secondary.clone(), &vpn),
     ] {
         assert!(matches!(
             nm.validate(&request),
@@ -834,6 +847,28 @@ fn delegated_dns() {
     );
     command("nmcli", &["connection", "up", "osdns-ci"], None);
     let default = nm.apply(&policy).unwrap();
+    // Reapply keeps the same servers. The old routing suffix must already
+    // be gone when update returns, without a test-side propagation delay.
+    let extra = DnsConfig::builder(scope.clone())
+        .nameserver(vpn.address)
+        .routing_domains([".", "withdraw.osdns.test"])
+        .build()
+        .unwrap();
+    default.update(&extra).unwrap();
+    default.update(&policy).unwrap();
+    assert_eq!(
+        resolved.snapshot(&scope).unwrap().routing_domains(),
+        policy.routing_domains()
+    );
+    default.update(&servers_only(scope.clone(), &vpn)).unwrap();
+    assert!(
+        resolved
+            .snapshot(&scope)
+            .unwrap()
+            .routing_domains()
+            .is_empty()
+    );
+    default.update(&policy).unwrap();
     let mut split = None;
     transition(&vpn, &[&base, &v6], PUBLIC, || {
         split = Some(nm.apply(&internal).unwrap());
@@ -863,13 +898,13 @@ fn delegated_dns() {
     assert!(matches!(split.status(), LeaseStatus::Installed(_)));
     transition(&vpn, &[&base, &v6], PUBLIC, || split.restore().unwrap());
     assert_eq!(nm.snapshot(&secondary).unwrap(), original_secondary);
-    while !resolved
-        .snapshot(&secondary)
-        .is_ok_and(|c| c.routing_domains().is_empty())
-    {
-        assert!(Instant::now() < deadline, "IPv6-only withdrawal failed");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    assert!(
+        resolved
+            .snapshot(&secondary)
+            .unwrap()
+            .routing_domains()
+            .is_empty()
+    );
     expect(INTERNAL, &vpn, &[&v6, &base], false);
     default.restore().unwrap();
     assert!(resolved.recover_stale().unwrap().is_empty());

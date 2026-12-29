@@ -227,6 +227,15 @@ impl Inner {
             .insert(resource.clone(), Arc::downgrade(lease));
     }
 
+    /// The native event can precede registration or be suppressed as our own
+    /// write. Queue a pass whenever the set of resources changes mid-operation.
+    pub(crate) fn track_change(&self, resource: &ResourceId, lease: &crate::lease::SharedLease) {
+        self.register_active(resource, lease);
+        if self.conflict_policy == crate::ConflictPolicy::Enforce {
+            self.reconciler.schedule(resource.clone(), false);
+        }
+    }
+
     pub(crate) fn unregister_active(&self, resource: &ResourceId) {
         self.active.lock().remove(resource);
         self.reconciler.remove(resource);
@@ -246,11 +255,16 @@ impl Inner {
             (shared, reconciler.pending_pass(resource))
         };
         let mut state = shared.lock();
-        if state.phase != crate::lease::Phase::Active || !state.contains(resource) {
+        if state.phase != crate::lease::Phase::Active || !state.tracks(resource) {
             reconciler.complete_unless_touched(resource, generation);
             return ReconcileOutcome::NoActiveLease;
         }
         let outcome = self.reconcile_target(resource, &shared, &mut state, reconciler, replan);
+        // A pass can replace its own registration, including when a native
+        // session failed partway. Retry only the newly registered resources.
+        if !state.tracks(resource) {
+            return outcome;
+        }
         match outcome {
             ReconcileOutcome::NoActiveLease
             | ReconcileOutcome::StillOurs
@@ -280,9 +294,9 @@ impl Inner {
         replan: bool,
     ) -> ReconcileOutcome {
         use crate::lease::Binding;
-        if let Binding::Session(session) = &mut state.binding {
-            return match session.reconcile() {
-                Ok(()) => ReconcileOutcome::StillOurs,
+        if matches!(state.binding, Binding::Session(_)) {
+            return match state.reconcile_session(self, shared) {
+                Ok(_) => ReconcileOutcome::StillOurs,
                 Err(_) => ReconcileOutcome::Failed,
             };
         }
@@ -309,10 +323,11 @@ impl Inner {
         // D-Bus can report a device change before the route notification.
         // A proved replacement is already sufficient reason to replan. The
         // stability timer is for external edits to a still-live target.
-        let status = (!(replan && follows)).then(|| {
-            self.backend
-                .resource_status(&binding.records[index].record.identity)
-        });
+        let entry = &binding.records[index];
+        // An expired incarnation was already proved gone. A retry must
+        // inspect the replacement attempt, even on a DNS-only wakeup.
+        let replan = follows && (replan || matches!(entry.state, LiveState::Expired(_)));
+        let status = (!replan).then(|| self.backend.resource_status(&entry.record.identity));
         if follows
             && matches!(
                 status,
@@ -389,7 +404,7 @@ impl Inner {
         {
             // DHCP, another source record or resolver priority may change the
             // effective selection while our own record is completely intact.
-            return match self.backend.activation(resource, &entry.record.desired) {
+            return match self.backend.activation(&first, &entry.record.desired) {
                 Ok(_) => ReconcileOutcome::StillOurs,
                 Err(_) => ReconcileOutcome::Failed,
             };
@@ -496,8 +511,8 @@ impl Inner {
                     }
                     // Keep residue volatile until resolution or teardown. A crash
                     // before evidence publication must remain fail-closed.
-                    MutationResidue::Pending(pending) => LiveState::Compensating {
-                        pending,
+                    MutationResidue::Pending(pending, _) => LiveState::Compensating {
+                        pending: *pending,
                         resume: Box::new(resume),
                     },
                 };

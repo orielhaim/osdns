@@ -294,7 +294,11 @@ impl Backend for SystemdResolved {
         })
     }
 
-    fn activation(&self, _: &ResourceId, _: &NormalizedConfig) -> Result<crate::Verification> {
+    fn activation(
+        &self,
+        _: &PlatformSnapshot,
+        _: &NormalizedConfig,
+    ) -> Result<crate::Verification> {
         // A read-back from a service that has stopped managing DNS must
         // never be reported as an installed configuration.
         self.current_capabilities()?;

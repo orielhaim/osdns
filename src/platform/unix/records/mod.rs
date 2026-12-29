@@ -647,8 +647,16 @@ impl Backend for Records {
         Ownership::Overlay
     }
 
-    fn confirm_release(&self, id: &ResourceId) -> Result<()> {
-        // Only called when the source was already absent on entry. A prior
+    fn confirm_release(
+        &self,
+        target: &PlatformSnapshot,
+        _: Option<&PlatformSnapshot>,
+    ) -> Result<()> {
+        if data(target)?.source.is_some() {
+            return Ok(());
+        }
+        let id = &target.resource;
+        // The source was already absent on entry. A prior
         // withdrawal may have removed it and then failed a hook, leaving
         // stale resolver output. Normal successful -d never needs this pass.
         self.probe.propagation_ready()?;
@@ -859,9 +867,13 @@ impl Backend for Records {
             .is_some_and(|input| self.matches_input(&self.input(tag, plan), input))
     }
 
-    fn activation(&self, id: &ResourceId, plan: &NormalizedConfig) -> Result<Verification> {
+    fn activation(
+        &self,
+        previous: &PlatformSnapshot,
+        plan: &NormalizedConfig,
+    ) -> Result<Verification> {
         self.verify(
-            id,
+            &previous.resource,
             plan,
             #[cfg(feature = "openresolv")]
             None,

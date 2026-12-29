@@ -57,7 +57,8 @@ impl Inner {
         };
         self.fire(TxPoint::AfterRecoveryReadback)?;
         if self.backend.equivalent(&current, &record.before) {
-            self.backend.confirm_release(&resource)?;
+            self.backend
+                .confirm_release(&record.before, record.applied.as_ref())?;
             self.journal.remove(&record.lease_id, &resource)?;
             self.fire(TxPoint::AfterRecoveryJournal)?;
             return Ok(RecoveryOutcome::JournalCleared {

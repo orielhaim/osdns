@@ -189,9 +189,9 @@ pub(crate) fn watch_directories(
                     }
                     let slot = event.udata() as usize;
                     let dir = &mut dirs[slot];
-                    let removed = event
-                        .fflags()
-                        .intersects(FilterFlag::NOTE_RENAME | FilterFlag::NOTE_DELETE);
+                    let flags = event.fflags();
+                    let removed =
+                        flags.intersects(FilterFlag::NOTE_RENAME | FilterFlag::NOTE_DELETE);
                     if dir
                         .file
                         .as_ref()
@@ -200,17 +200,22 @@ pub(crate) fn watch_directories(
                         if removed {
                             break 'watch;
                         }
-                    } else if !removed {
-                        if let Some(child) = dir
-                            .children
-                            .values()
-                            .find(|f| f.file.as_raw_fd() as usize == event.ident())
+                    } else {
+                        // kqueue can combine a write with a rename. Refresh
+                        // alone sees no change if the same vnode moved back.
+                        if flags.intersects(FilterFlag::NOTE_WRITE | FilterFlag::NOTE_ATTRIB)
+                            && let Some(child) = dir
+                                .children
+                                .values()
+                                .find(|f| f.file.as_raw_fd() as usize == event.ident())
                         {
                             callback(&DnsEvent::ResourceChanged {
                                 resource: child.resource.clone(),
                             });
                         }
-                        continue;
+                        if !removed {
+                            continue;
+                        }
                     }
                     if dir.refresh(&queue, slot, &mapper, Some(&callback)).is_err() {
                         break 'watch;
@@ -238,4 +243,64 @@ pub(crate) fn watch_directories(
         drop(write); // EOF wakes kevent, including an in-flight registration.
         let _ = worker.join();
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_write_while_renamed_is_reported_when_the_same_vnode_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let trigger = dir.path().join("trigger");
+        let target = dir.path().join("target");
+        let moved = dir.path().join("moved");
+        fs::write(&trigger, "start").unwrap();
+        fs::write(&target, "old").unwrap();
+        let mapper: ResourceMapper = Arc::new(|path| {
+            let name = path.file_name()?.to_str()?;
+            matches!(name, "trigger" | "target")
+                .then(|| ResourceId::new(format!("test:{name}")).unwrap())
+        });
+
+        // Hold the kqueue reader in an unrelated callback so the kernel can
+        // coalesce rename and write before the next event batch is read.
+        let (entered, paused) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let wait = parking_lot::Mutex::new(Some(wait));
+        let (changed, observed) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let handle = watch_directories(
+            BackendKind::ResolvConfFile,
+            &[dir.path().to_owned()],
+            mapper,
+            Arc::new(move |event| {
+                if let DnsEvent::ResourceChanged { resource } = event {
+                    if resource.as_str() == "test:trigger" {
+                        if let Some(wait) = wait.lock().take() {
+                            let _ = entered.send(());
+                            let _ = wait.recv_timeout(timeout);
+                        }
+                    } else {
+                        let _ = changed.send(resource.clone());
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        fs::write(&trigger, "pause").unwrap();
+        paused.recv_timeout(timeout).unwrap();
+        fs::rename(&target, &moved).unwrap();
+        fs::write(&moved, "changed").unwrap();
+        fs::rename(&moved, &target).unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(
+            observed.recv_timeout(timeout).unwrap().as_str(),
+            "test:target"
+        );
+        assert!(handle.is_active());
+        handle.stop();
+    }
 }

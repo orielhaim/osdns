@@ -223,7 +223,7 @@ impl MutationAttempt {
 pub(crate) trait NativeSession: Send {
     fn resources(&self) -> &[ResourceId];
     fn update(&mut self, plan: &NormalizedConfig) -> Result<()>;
-    fn verify(&self) -> Result<crate::Verification>;
+    fn verify(&mut self) -> Result<crate::Verification>;
     fn reconcile(&mut self) -> Result<()>;
     fn close(&mut self) -> Result<()>;
 }
@@ -298,11 +298,12 @@ pub(crate) trait Backend: Send + Sync {
         self.capture(&self.primary_resource(scope)?)
     }
 
-    /// Verify propagation independently of the ownership comparison. Most native
-    /// APIs expose only their own fields, never the selected resolver.
+    /// Verify propagation independently of the ownership comparison. `previous`
+    /// is the snapshot immediately before the write, or the current snapshot
+    /// for a read-only check. A removed route must propagate too.
     fn activation(
         &self,
-        _resource: &ResourceId,
+        _previous: &PlatformSnapshot,
         _plan: &NormalizedConfig,
     ) -> Result<crate::Verification> {
         Ok(crate::Verification::Configuration)
@@ -310,7 +311,11 @@ pub(crate) trait Backend: Send + Sync {
 
     /// Check that a withdrawn overlay has propagated before discarding its
     /// remaining journal evidence, including retries after partial failures.
-    fn confirm_release(&self, _resource: &ResourceId) -> Result<()> {
+    fn confirm_release(
+        &self,
+        _target: &PlatformSnapshot,
+        _previous: Option<&PlatformSnapshot>,
+    ) -> Result<()> {
         Ok(())
     }
 

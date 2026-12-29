@@ -20,6 +20,7 @@ pub(crate) struct VerifiedMutation(PlatformSnapshot);
 /// Shared transaction intent and its authoritative runtime lifecycle.
 /// `record` is the schema-5 publication payload, not proof of publication.
 /// `state` controls whether it is safe to finalize, compensate, or mutate.
+#[derive(Clone)]
 pub(crate) struct LiveRecord {
     pub(crate) record: JournalRecord,
     pub(crate) state: LiveState,
@@ -33,7 +34,9 @@ pub(crate) enum LiveState {
     Committed,
     /// The old incarnation was proved gone while we still held its lock.
     /// A retry must never use it to clear a replacement attempt's journal.
-    Expired,
+    Expired(Option<Box<LiveRecord>>),
+    /// No native mutation remains. Only removal of the claim needs retrying.
+    RemovalPending,
     /// Durable intent with no outstanding native mutation. Enforce may replace
     /// it with a new durable intent without claiming ownership of current state.
     Unmutated,
@@ -97,7 +100,7 @@ pub(crate) struct PendingRollback {
 pub(crate) enum MutationResidue {
     Unchanged,
     Restored(Option<PlatformSnapshot>),
-    Pending(PendingRollback),
+    Pending(Box<PendingRollback>, Error),
 }
 
 pub(crate) struct MutationFailure {
@@ -109,6 +112,22 @@ pub(crate) struct PreparedLease {
     pub(crate) records: Vec<LiveRecord>,
     pub(crate) was_noop: bool,
     pub(crate) pending: Vec<Error>,
+}
+
+/// A failed acquisition has no caller-owned lease, but a transition does.
+/// Hand back unfinished work before the caller releases any selector locks.
+pub(crate) struct InstallFailure {
+    pub(crate) error: Error,
+    pub(crate) remaining: Vec<LiveRecord>,
+}
+
+impl From<Error> for InstallFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            remaining: Vec::new(),
+        }
+    }
 }
 
 pub(crate) fn transaction_error(primary: Error, cleanup: Vec<Error>) -> Error {
@@ -130,7 +149,7 @@ impl Inner {
         lease_id: Uuid,
         resources: &[ResourceId],
         plan: &NormalizedConfig,
-    ) -> Result<PreparedLease> {
+    ) -> std::result::Result<PreparedLease, InstallFailure> {
         self.fire(TxPoint::AfterLock)?;
         let mut journals = self.journal.records()?;
         for resource in resources {
@@ -284,7 +303,7 @@ impl Inner {
                             }
                             OwnershipIdentity::BestEffort => produced.unwrap_or(actual),
                         };
-                        if let Err(error) = self.backend.activation(resource, plan) {
+                        if let Err(error) = self.backend.activation(expected_current, plan) {
                             return fail(Some(proof), error);
                         }
                         *suppression = points.suppress_events.then(|| proof.clone());
@@ -324,7 +343,7 @@ impl Inner {
         };
         match self.compensate_locked(identity, &mut pending, None, suppression) {
             Ok(restored) => MutationResidue::Restored(restored),
-            Err(_) => MutationResidue::Pending(pending),
+            Err(error) => MutationResidue::Pending(Box::new(pending), error),
         }
     }
 
@@ -357,6 +376,12 @@ impl Inner {
         let current = self.backend.readback(&identity.resource)?;
         // A target match needs no write and grants no new ownership identity.
         if self.backend.equivalent(&current, &pending.target) {
+            if let Some(previous) = &pending.evidence
+                && !self.backend.equivalent(previous, &pending.target)
+            {
+                self.backend
+                    .confirm_release(&pending.target, Some(previous))?;
+            }
             let proof = pending
                 .evidence
                 .as_ref()
@@ -421,22 +446,56 @@ impl Inner {
         Ok(verified)
     }
 
-    fn persist_unmutated(&self, records: &[JournalRecord]) -> Result<()> {
-        for (index, record) in records.iter().enumerate() {
-            if let Err(primary) = self.journal.write(record) {
-                // Failed publication may already be visible, but no native mutation has begun.
-                let cleanup = records[..=index]
-                    .iter()
-                    .filter_map(|record| {
-                        self.journal
-                            .remove(&record.lease_id, &record.resource)
-                            .err()
-                    })
-                    .collect();
-                return Err(transaction_error(primary, cleanup));
+    /// Unwind only writes that actually ran. The failing write has already
+    /// attempted compensation, so never retry it as part of this same pass.
+    pub(crate) fn abort_install(
+        &self,
+        primary: Error,
+        live: Vec<LiveRecord>,
+        mut cleanup: Vec<Error>,
+    ) -> InstallFailure {
+        let mut remaining = Vec::new();
+        for mut entry in live.into_iter().rev() {
+            match &entry.state {
+                LiveState::Verified(mutation) => {
+                    let record = &entry.record;
+                    if let MutationResidue::Pending(pending, error) = self.rollback_proven(
+                        &record.identity,
+                        Some(mutation.0.clone()),
+                        &record.before,
+                    ) {
+                        cleanup.push(error);
+                        let resume = record.clone();
+                        if let Err(error) = self.retain_compensation(&mut entry, *pending, resume) {
+                            cleanup.push(error);
+                        }
+                        remaining.push(entry);
+                        continue;
+                    }
+                }
+                LiveState::Compensating { .. } | LiveState::Repair(_) => {
+                    remaining.push(entry);
+                    continue;
+                }
+                LiveState::Committed => {
+                    if let Err(error) = self.restore_live_state(&mut entry) {
+                        cleanup.push(error);
+                        remaining.push(entry);
+                    }
+                    continue;
+                }
+                LiveState::Unmutated => {}
+                _ => unreachable!("unexpected initial transaction state"),
+            }
+            if let Err(error) = self.remove_released(&mut entry) {
+                cleanup.push(error);
+                remaining.push(entry);
             }
         }
-        Ok(())
+        InstallFailure {
+            error: transaction_error(primary, cleanup),
+            remaining,
+        }
     }
 
     /// Runs one apply transaction over already-locked resources.
@@ -452,8 +511,8 @@ impl Inner {
         lease_id: Uuid,
         observations: Vec<crate::platform::BoundObservation>,
         plan: &NormalizedConfig,
-    ) -> Result<PreparedLease> {
-        let mut records = Vec::with_capacity(observations.len());
+    ) -> std::result::Result<PreparedLease, InstallFailure> {
+        let mut live = Vec::with_capacity(observations.len());
         for crate::platform::BoundObservation {
             snapshot: before,
             identity,
@@ -461,9 +520,9 @@ impl Inner {
         {
             let matches = self.backend.matches_desired(&before, plan);
             if matches {
-                self.backend.activation(&identity.resource, plan)?;
+                self.backend.activation(&before, plan)?;
             }
-            records.push(JournalRecord {
+            let record = JournalRecord {
                 schema_version: crate::journal::SCHEMA_VERSION,
                 owner: self.owner.clone(),
                 lease_id,
@@ -478,128 +537,67 @@ impl Inner {
                 applied: matches.then(|| before.clone()),
                 before,
                 desired: plan.clone(),
+            };
+            live.push(LiveRecord {
+                record,
+                state: LiveState::Unmutated,
             });
         }
-        let was_noop = records.iter().all(|r| r.phase == Phase::Applied);
-        self.persist_unmutated(&records)?;
-        if was_noop {
-            self.fire(TxPoint::AfterApplied)?;
-            return Ok(PreparedLease {
-                records: records
-                    .into_iter()
-                    .map(|record| LiveRecord {
-                        record,
-                        state: LiveState::Committed,
-                    })
-                    .collect(),
-                was_noop,
-                pending: vec![],
-            });
+        let was_noop = live.iter().all(|e| e.record.phase == Phase::Applied);
+        for (index, entry) in live.iter().enumerate() {
+            if let Err(error) = self.journal.write(&entry.record) {
+                // Even the failing publication can already be visible.
+                live.truncate(index + 1);
+                return Err(self.abort_install(error, live, Vec::new()));
+            }
         }
-        self.fire(TxPoint::AfterPrepared)?;
-        let mut mutations = Vec::with_capacity(records.len());
-        for (index, record) in records.iter().enumerate() {
+        if !was_noop && let Err(error) = self.fire(TxPoint::AfterPrepared) {
+            return Err(self.abort_install(error, live, Vec::new()));
+        }
+        for entry in &mut live {
+            let record = &entry.record;
             if record.phase == Phase::Applied {
-                mutations.push(None);
                 continue;
             }
             match self.mutate_and_verify(&record.identity, &record.before, plan, INITIAL_POINTS) {
-                Ok(mutation) => mutations.push(Some(mutation)),
+                Ok(mutation) => entry.state = LiveState::Verified(mutation),
                 Err(failure) => {
                     let MutationFailure { error, residue } = *failure;
                     let mut cleanup = Vec::new();
-                    for (record, mutation) in records[..index].iter().zip(mutations).rev() {
-                        let Some(mutation) = mutation else {
-                            if let Err(error) =
-                                self.journal.remove(&record.lease_id, &record.resource)
-                            {
-                                cleanup.push(error);
-                            }
-                            continue;
-                        };
-                        match self.rollback_proven(
-                            &record.identity,
-                            Some(mutation.0),
-                            &record.before,
-                        ) {
-                            MutationResidue::Restored(_) => {
-                                if let Err(error) =
-                                    self.journal.remove(&record.lease_id, &record.resource)
-                                {
-                                    cleanup.push(error);
-                                }
-                            }
-                            MutationResidue::Pending(pending) => {
-                                let mut retained = record.clone();
-                                retained.applied = pending.evidence;
-                                if let Err(error) = self.journal.write(&retained) {
-                                    cleanup.push(error);
-                                }
-                                cleanup.push(Error::IndeterminateMutation {
-                                    backend: self.backend.kind(),
-                                    message: format!(
-                                        "apply rollback could not restore {}",
-                                        record.resource
-                                    ),
-                                });
-                            }
-                            MutationResidue::Unchanged => unreachable!(),
+                    if let MutationResidue::Pending(pending, rollback) = residue {
+                        // An intervening writer already displaced our mutation.
+                        // Keep its evidence for guarded recovery without treating
+                        // a refused overwrite as a second failed native write.
+                        if !rollback.is_external_modification() {
+                            cleanup.push(rollback);
                         }
-                    }
-                    let failed = &records[index];
-                    match residue {
-                        MutationResidue::Pending(pending) => {
-                            let mut retained = failed.clone();
-                            retained.applied = pending.evidence;
-                            if let Err(error) = self.journal.write(&retained) {
-                                cleanup.push(error);
-                            }
-                        }
-                        MutationResidue::Restored(_) | MutationResidue::Unchanged => {
-                            if let Ok(now) = self.backend.readback(&failed.resource)
-                                && self.backend.equivalent(&now, &failed.before)
-                                && let Err(error) =
-                                    self.journal.remove(&failed.lease_id, &failed.resource)
-                            {
-                                cleanup.push(error);
-                            }
-                        }
-                    }
-                    for record in &records[index + 1..] {
-                        if let Err(error) = self.journal.remove(&record.lease_id, &record.resource)
-                        {
+                        let resume = record.clone();
+                        if let Err(error) = self.retain_compensation(entry, *pending, resume) {
                             cleanup.push(error);
                         }
                     }
-                    return Err(transaction_error(error, cleanup));
+                    return Err(self.abort_install(error, live, cleanup));
                 }
             }
         }
-        let mut live: Vec<LiveRecord> = records
-            .into_iter()
-            .map(|record| LiveRecord {
-                record,
-                state: LiveState::Prepared,
-            })
-            .collect();
         let mut pending = Vec::new();
-        for (record, mutation) in live.iter_mut().zip(mutations) {
-            let Some(mutation) = mutation else {
-                record.state = LiveState::Committed;
-                continue;
-            };
-            if let Err(_error) = self.commit_verified(record, mutation) {
-                osdns_warn!(resource = %record.record.resource, error = %_error,
+        for entry in &mut live {
+            if matches!(entry.state, LiveState::Unmutated) {
+                entry.state = LiveState::Committed;
+            } else if let Err(error) = self.resolve_live(entry, None) {
+                osdns_warn!(resource = %entry.record.resource, error = %error,
                     "verified mutation remains pending until journal finalization succeeds");
-                pending.push(_error);
+                pending.push(error);
             }
         }
-        if pending.is_empty() {
-            self.fire(TxPoint::AfterApplied)?;
+        if pending.is_empty()
+            && let Err(error) = self.fire(TxPoint::AfterApplied)
+        {
+            return Err(self.abort_install(error, live, Vec::new()));
         }
         Ok(PreparedLease {
             records: live,
-            was_noop: false,
+            was_noop,
             pending,
         })
     }
@@ -632,7 +630,7 @@ impl Inner {
             }
             let needs_write = !self.backend.matches_desired(&current, plan);
             if !needs_write {
-                self.backend.activation(&entry.record.resource, plan)?;
+                self.backend.activation(&current, plan)?;
             }
             changed.push(needs_write);
         }
@@ -695,15 +693,9 @@ impl Inner {
                     for ((mut previous, guard), residue) in old.into_iter().zip(live).zip(residues)
                     {
                         let restored = match residue {
-                            MutationResidue::Pending(pending) => {
-                                cleanup.push(Error::IndeterminateMutation {
-                                    backend: self.backend.kind(),
-                                    message: format!(
-                                        "update rollback could not restore {}",
-                                        previous.resource
-                                    ),
-                                });
-                                self.retain_compensation(guard, pending, previous)
+                            MutationResidue::Pending(pending, rollback) => {
+                                cleanup.push(rollback);
+                                self.retain_compensation(guard, *pending, previous)
                             }
                             MutationResidue::Restored(identity) => {
                                 // Rollback may have changed the generation.
@@ -818,7 +810,7 @@ impl Inner {
         }
         match live.state.clone() {
             LiveState::Committed | LiveState::Unmutated => Ok(()),
-            LiveState::Expired => Err(Error::ResourceGone {
+            LiveState::Expired(_) | LiveState::RemovalPending => Err(Error::ResourceGone {
                 backend: self.backend.kind(),
                 resource: live.record.resource.clone(),
                 message: "the previous incarnation has been retired".into(),
@@ -879,24 +871,35 @@ impl Inner {
         }
     }
 
+    /// Native release is final. If unlink or directory sync fails, a later
+    /// writer must not be mistaken for an unfinished native rollback.
+    fn remove_released(&self, live: &mut LiveRecord) -> Result<()> {
+        live.state = LiveState::RemovalPending;
+        self.journal
+            .remove(&live.record.lease_id, &live.record.resource)
+    }
+
     /// Restores one live-lease resource to its `before` snapshot, failing
     /// with [`Error::ExternalModification`] when the current state is no
     /// longer the verified applied state.
     pub(crate) fn restore_live_state(&self, live: &mut LiveRecord) -> Result<()> {
         let record = &live.record;
         let resource = &record.resource;
-        if matches!(live.state, LiveState::Expired) {
-            // Only the subsequent failed install can have a record here.
-            // Its evidence must be evaluated independently of the dead link.
-            if let Some(current) = self.journal.reread(&record.lease_id, resource)? {
-                self.recover_for_resource(current)?;
+        if let LiveState::Expired(replacement) = &mut live.state {
+            // The old and replacement incarnations share one selector lock
+            // and journal name. Only the replacement can still need cleanup.
+            if let Some(attempt) = replacement {
+                self.restore_live_state(attempt)?;
+                *replacement = None;
             }
             return Ok(());
         }
+        if matches!(live.state, LiveState::RemovalPending) {
+            return self.remove_released(live);
+        }
         match self.backend.resource_status(&record.identity)? {
             ResourceStatus::Gone | ResourceStatus::Replaced => {
-                self.journal.remove(&record.lease_id, resource)?;
-                return Ok(());
+                return self.remove_released(live);
             }
             ResourceStatus::Ambiguous => {
                 return Err(Error::ResourceIdentity {
@@ -909,16 +912,14 @@ impl Inner {
         }
         let mut current = match self.backend.readback(resource) {
             Ok(current) => current,
-            Err(Error::ResourceGone { .. }) => {
-                self.journal.remove(&record.lease_id, resource)?;
-                return Ok(());
-            }
+            Err(Error::ResourceGone { .. }) => return self.remove_released(live),
             Err(error) => return Err(error),
         };
         self.fire(TxPoint::AfterRestoreReadback)?;
         if self.backend.equivalent(&current, &record.before) {
-            self.backend.confirm_release(resource)?;
-            self.journal.remove(&record.lease_id, resource)?;
+            self.backend
+                .confirm_release(&record.before, record.applied.as_ref())?;
+            self.remove_released(live)?;
             self.fire(TxPoint::AfterRestoreJournal)?;
             return Ok(());
         }
@@ -926,9 +927,9 @@ impl Inner {
             self.resolve_live(live, Some(&current))?;
             current = self.backend.readback(&live.record.resource)?;
             if self.backend.equivalent(&current, &live.record.before) {
-                self.backend.confirm_release(&live.record.resource)?;
-                self.journal
-                    .remove(&live.record.lease_id, &live.record.resource)?;
+                self.backend
+                    .confirm_release(&live.record.before, live.record.applied.as_ref())?;
+                self.remove_released(live)?;
                 self.fire(TxPoint::AfterRestoreJournal)?;
                 return Ok(());
             }
@@ -969,13 +970,7 @@ impl Inner {
             let _ = self.retain_compensation(live, pending, resume);
             return Err(error);
         }
-        live.state = LiveState::Compensating {
-            pending,
-            resume: Box::new(resume),
-        };
-        let record = &live.record;
-        let resource = &record.resource;
-        self.journal.remove(&record.lease_id, resource)?;
+        self.remove_released(live)?;
         self.fire(TxPoint::AfterRestoreJournal)?;
         Ok(())
     }

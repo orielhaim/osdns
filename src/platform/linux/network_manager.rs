@@ -135,6 +135,40 @@ impl NetworkManager {
         (&self.dns_mode, &self.rc_manager)
     }
 
+    /// Reapply can return before resolved has consumed this link's settings.
+    fn wait_for_resolved(
+        &self,
+        resource: &ResourceId,
+        ready: impl Fn(&resolve1::ResolvedSnapshot) -> bool,
+    ) -> Result<()> {
+        use std::time::{Duration, Instant};
+        let index = link::index(resource)? as i32;
+        let deadline = Instant::now() + Duration::from_millis(750);
+        block_on(async {
+            let (conn, owner) = self
+                .bus
+                .service(resolve1::RESOLVED_SERVICE)
+                .await
+                .map_err(dbus_error)?;
+            let resolver = resolve1::manager(&conn, &owner).await?;
+            loop {
+                let actual = resolve1::snapshot_of(&resolver, resource, index).await?;
+                if ready(&actual) {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(Error::ActivationFailed {
+                        resource: resource.clone(),
+                        detail: "NetworkManager did not propagate the link's DNS servers, domains or default-route policy to resolved".into(),
+                    });
+                }
+                zruntime::SharedRuntime::current()?
+                    .sleep(Duration::from_millis(30))
+                    .await;
+            }
+        })
+    }
+
     fn mutate_bound(
         &self,
         identity: &ResourceIdentity,
@@ -353,6 +387,20 @@ impl NetworkManager {
         Ok(&Self::snapshot_data(snapshot)?.fields)
     }
 
+    fn desired_fields(
+        &self,
+        snapshot: &PlatformSnapshot,
+        plan: &NormalizedConfig,
+    ) -> Result<Fields> {
+        let fields = Self::fields_from_snapshot(snapshot)?;
+        if self.dns_mode == "systemd-resolved" {
+            // Make sure we can identify withdrawals before replacing the
+            // native configuration, including when it changed after planning.
+            fields.routes()?;
+        }
+        fields.desired(plan)
+    }
+
     fn snapshot_data(snapshot: &PlatformSnapshot) -> Result<&NmSnapshotData> {
         match &snapshot.data {
             SnapshotData::NetworkManager(data) => Ok(data),
@@ -530,9 +578,10 @@ impl Backend for NetworkManager {
 
     fn activation(
         &self,
-        resource: &ResourceId,
+        previous: &PlatformSnapshot,
         plan: &NormalizedConfig,
     ) -> Result<crate::Verification> {
+        let resource = &previous.resource;
         let caps = self.current_capabilities()?;
         if !plan.routing_domains.is_empty() && !caps.split_dns.available() {
             return Err(Error::ActivationFailed {
@@ -541,34 +590,11 @@ impl Backend for NetworkManager {
             });
         }
         if self.dns_mode == "systemd-resolved" {
-            use std::time::{Duration, Instant};
-            let index = link::index(resource)? as i32;
-            let deadline = Instant::now() + Duration::from_millis(750);
-            block_on(async {
-                let (conn, owner) = self
-                    .bus
-                    .service(resolve1::RESOLVED_SERVICE)
-                    .await
-                    .map_err(dbus_error)?;
-                let resolver = resolve1::manager(&conn, &owner).await?;
-                // Reapply can return before resolved has consumed the new
-                // DNS, domains and default-route settings.
-                loop {
-                    let actual = resolve1::snapshot_of(&resolver, resource, index).await?;
-                    if actual.reflects(plan) {
-                        return Ok(());
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(Error::ActivationFailed {
-                            resource: resource.clone(),
-                            detail: "NetworkManager did not propagate the servers or domain policy to resolved, or the private link is also a DNS default".into(),
-                        });
-                    }
-                    zruntime::SharedRuntime::current()?
-                        .sleep(Duration::from_millis(30))
-                        .await;
-                }
-            })?;
+            let mut removed = Self::fields_from_snapshot(previous)?.routes()?;
+            removed.retain(|domain| {
+                !plan.routing_domains.contains(domain) || plan.search_domains.contains(domain)
+            });
+            self.wait_for_resolved(resource, |actual| actual.reflects(plan, &removed))?;
         }
         Ok(crate::Verification::Configuration)
     }
@@ -641,7 +667,7 @@ impl Backend for NetworkManager {
         expected: &PlatformSnapshot,
         plan: &NormalizedConfig,
     ) -> crate::platform::MutationAttempt {
-        match Self::fields_from_snapshot(expected).and_then(|fields| fields.desired(plan)) {
+        match self.desired_fields(expected, plan) {
             Ok(fields) => self.mutate_bound(identity, expected, &fields, "apply"),
             Err(error) => MutationAttempt::Rejected { error },
         }
@@ -653,10 +679,41 @@ impl Backend for NetworkManager {
         expected: &PlatformSnapshot,
         target: &PlatformSnapshot,
     ) -> crate::platform::MutationAttempt {
-        match Self::fields_from_snapshot(target) {
-            Ok(fields) => self.mutate_bound(identity, expected, fields, "restore"),
-            Err(error) => crate::platform::MutationAttempt::Rejected { error },
+        let fields = match Self::fields_from_snapshot(target) {
+            Ok(fields) => fields,
+            Err(error) => return MutationAttempt::Rejected { error },
+        };
+        let outcome = self.mutate_bound(identity, expected, fields, "restore");
+        if matches!(outcome, MutationAttempt::Performed { .. })
+            && let Err(error) = self.confirm_release(target, Some(expected))
+        {
+            // Keep the pre-restore evidence until withdrawal can be verified.
+            return MutationAttempt::Indeterminate {
+                error,
+                produced: None,
+            };
         }
+        outcome
+    }
+
+    fn confirm_release(
+        &self,
+        target: &PlatformSnapshot,
+        previous: Option<&PlatformSnapshot>,
+    ) -> Result<()> {
+        if self.dns_mode == "systemd-resolved"
+            && let Some(previous) = previous
+        {
+            let mut removed = Self::fields_from_snapshot(previous)?.routes()?;
+            let restored = Self::fields_from_snapshot(target)?.routes()?;
+            removed.retain(|domain| !restored.contains(domain));
+            if !removed.is_empty() {
+                self.wait_for_resolved(&target.resource, |actual| {
+                    actual.routes_withdrawn(&removed)
+                })?;
+            }
+        }
+        Ok(())
     }
 
     fn equivalent(&self, a: &PlatformSnapshot, b: &PlatformSnapshot) -> bool {
@@ -683,7 +740,7 @@ impl Backend for NetworkManager {
 
     fn validate_plan(&self, intent: &DnsConfig, _: &Capabilities) -> Result<()> {
         let snapshot = self.primary_snapshot(intent.scope())?;
-        Self::fields_from_snapshot(&snapshot)?.desired(&intent.policy)?;
+        self.desired_fields(&snapshot, &intent.policy)?;
         Ok(())
     }
 

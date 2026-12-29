@@ -319,6 +319,8 @@ jobs:
             /usr/sbin/pkg_add -u cargo-nextest
           run: |
             set -eu
+            # Nextest lists binaries before test-group limits apply.
+            export TOKIO_WORKER_THREADS=1
             cargo fmt --all --check
             cargo clippy --locked --all-targets --all-features -- -D warnings
             for backend in openresolv resolv-conf; do

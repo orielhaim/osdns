@@ -74,7 +74,11 @@ pub(crate) struct ResolvedSnapshot {
 
 impl ResolvedSnapshot {
     #[cfg(feature = "network-manager")]
-    pub(super) fn reflects(&self, plan: &crate::normalize::NormalizedConfig) -> bool {
+    pub(super) fn reflects(
+        &self,
+        plan: &crate::normalize::NormalizedConfig,
+        removed: &[crate::DnsSuffix],
+    ) -> bool {
         use crate::platform::text_config::{resolved_dns_from_plan, resolved_domains_from_plan};
         // The plugin can group IPv4 and IPv6 differently. Each family's
         // addresses and their relative order must survive the handoff.
@@ -90,8 +94,18 @@ impl ResolvedSnapshot {
         }) && resolved_domains_from_plan(plan)
             .iter()
             .all(|d| self.domains.contains(d))
+            && self.routes_withdrawn(removed)
             && !(plan.is_split_only()
                 && (self.default_route || self.domains.iter().any(|(name, _)| name == ".")))
+    }
+
+    #[cfg(feature = "network-manager")]
+    pub(super) fn routes_withdrawn(&self, removed: &[crate::DnsSuffix]) -> bool {
+        removed.is_empty()
+            || !self.domains.iter().any(|(name, route_only)| {
+                *route_only
+                    && crate::DnsSuffix::parse(name).is_ok_and(|domain| removed.contains(&domain))
+            })
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -230,5 +244,54 @@ pub(super) fn dbus_resource_error(resource: &ResourceId, error: zbus::Error) -> 
             resource: resource.clone(),
             message: error.to_string(),
         }
+    }
+}
+
+#[cfg(all(test, feature = "network-manager"))]
+mod tests {
+    use super::*;
+    use crate::normalize::NormalizedConfig;
+    use crate::platform::text_config::{resolved_dns_from_plan, resolved_domains_from_plan};
+
+    #[rstest::rstest]
+    #[case::last_route(None)]
+    #[case::one_of_two(Some("retained.example"))]
+    #[case::catch_all(Some("."))]
+    fn stale_route_blocks_propagation_even_with_unchanged_servers(#[case] retained: Option<&str>) {
+        let plan = NormalizedConfig {
+            nameservers: vec!["192.0.2.53".parse().unwrap()],
+            routing_domains: retained.into_iter().map(|s| s.parse().unwrap()).collect(),
+            ..Default::default()
+        };
+        let mut snapshot = ResolvedSnapshot {
+            dns: ResolvedDns::Legacy(resolved_dns_from_plan(&plan)),
+            domains: resolved_domains_from_plan(&plan),
+            default_route: !plan.is_split_only(),
+        };
+        snapshot.domains.push(("inherited.example".into(), false));
+        snapshot.domains.push(("plugin.example".into(), true));
+        let removed = [crate::DnsSuffix::parse("old.example").unwrap()];
+        snapshot.domains.push(("OLD.example.".into(), true));
+        assert!(!snapshot.reflects(&plan, &removed));
+        snapshot.domains.pop();
+        assert!(snapshot.reflects(&plan, &removed));
+    }
+
+    #[test]
+    fn converting_a_route_to_a_search_domain_withdraws_only_the_old_role() {
+        let domain = crate::DnsSuffix::parse("corp.example").unwrap();
+        let plan = NormalizedConfig {
+            nameservers: vec!["192.0.2.53".parse().unwrap()],
+            search_domains: vec![domain.clone()],
+            ..Default::default()
+        };
+        let mut snapshot = ResolvedSnapshot {
+            dns: ResolvedDns::Legacy(resolved_dns_from_plan(&plan)),
+            domains: vec![(domain.to_string(), false), (domain.to_string(), true)],
+            default_route: true,
+        };
+        assert!(!snapshot.reflects(&plan, std::slice::from_ref(&domain)));
+        snapshot.domains.pop();
+        assert!(snapshot.reflects(&plan, &[domain]));
     }
 }

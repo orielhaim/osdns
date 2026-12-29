@@ -25,10 +25,11 @@ cargo test --doc --workspace --locked --no-default-features
 
 [The Nextest profiles](../.config/nextest.toml) keep independent tests
 parallel and put native DNS cases in a single-slot group. A mutex inside a
-test binary cannot protect a different process. On NetBSD 11, the pkgsrc
-0.9.145 runner also failed concurrent launches with `EBADF`, so that target
-uses the serial group for every test. A 30-iteration regression run passed
-with this configuration. No profile automatically retries failures.
+test binary cannot protect a different process. On NetBSD 11 the pkgsrc
+0.9.145 runner intermittently failed concurrent launches with `EBADF`.
+Use `TOKIO_WORKER_THREADS=1` there for discovery, which runs before the
+serial test group takes effect. CI and the BSD lab set it automatically.
+No profile automatically retries failures.
 
 CI collects all failures in a run and writes an independent JUnit report
 for each profile to `target/nextest/<profile>/junit.xml`. Ignored tests are
@@ -209,11 +210,12 @@ selection without adding loopback aliases or changing the default resolver.
 OSDNS_ALLOW_SYSTEM_MUTATION=1 OSDNS_LAB_BACKEND=disposable-macos bash tools/dns-lab/macos.sh
 ```
 
-The [macOS tests](../tests/dns_lab/macos.rs) check multiple session owners,
+The smoke suite checks synthetic service updates, watcher shutdown, exclusive
+creation and detachment by ordinary writers. It also exercises failed
+compensation and process exit with unique suffixes. The broader
+[resolver lab](../tests/dns_lab/macos.rs) checks multiple session owners,
 catch-all precedence, more-specific routing, search expansion, routing-only
-suffixes, updates, IPv6 upstreams and child exit without Rust cleanup. A
-separate Dynamic Store test covers exclusive creation, updates and foreign
-writes with changed and identical dictionaries.
+suffixes, updates, IPv6 upstreams and child exit without Rust cleanup.
 
 For physical transitions set `OSDNS_LAB_CONTROL` to the absolute path of
 a trusted executable on that **disposable** machine. It runs as root and
@@ -228,18 +230,23 @@ preclude assuming a nested guest or controllable Wi-Fi and Ethernet hardware.
 
 ## Observed results for 0.4.0
 
-These are local results. The CI workflow was linted locally. A test counted
-by the ordinary harness may have a closed mutation gate. Privileged runs
-are listed separately. Each ordinary total includes seven doctests.
-The Nextest runs used 0.9.154 on Linux, Windows and FreeBSD and 0.9.145 on NetBSD.
+These are local results. A test counted by the ordinary harness may have a
+closed mutation gate. Privileged runs are listed separately. Each ordinary
+total includes seven doctests. The Nextest versions were 0.9.148 on Linux,
+0.9.154 on Windows and FreeBSD and 0.9.145 on NetBSD.
 
 | Target | Ordinary checks | Separate native runs |
 | --- | --- | --- |
-| x86-64 Ubuntu 26.04.1, WSL2 kernel 6.18.58.1 | 353 passed for each of default and all features, 290 with defaults disabled | Ten resolver cases in eight Debian profiles, two service lifecycle cases and three D-Bus transition cases |
-| Windows x64 | 340 passed for each of default and all features, 277 with defaults disabled | Windows Sandbox, 11 native matrix and backend cases plus two resolver and recovery cases |
-| FreeBSD 15.1-RELEASE-p6, Rust 1.99.1 | 306 passed with all features | Ten cases including the native resolver on both a direct file and base Openresolv 3.9.2 |
-| NetBSD 11.0, Rust 1.100.1 | 306 passed with all features | Ten cases including the native resolver on both a direct file and base Openresolv 3.16.3 |
+| x86-64 Ubuntu 26.04.1, WSL2 kernel 6.18.58.1 | 377 passed for each of default and all features, 306 with defaults disabled | Ten resolver cases in eight Debian profiles, two service lifecycle cases and three D-Bus transition cases |
+| Windows x64 | 353 passed for each of default and all features, 290 with defaults disabled | Windows Sandbox, 11 native matrix and backend cases plus two resolver and recovery cases |
+| FreeBSD 15.1-RELEASE-p6, Rust 1.99.1 | 326 passed with all features | Ten cases including the native resolver on both a direct file and base Openresolv 3.9.2 |
+| NetBSD 11.0, Rust 1.100.1 | 326 passed with all features | Ten cases including the native resolver on both a direct file and base Openresolv 3.16.3 |
 | macOS arm64 | Cross-target compilation and Clippy, plus platform-independent policy and table fixtures | No connected Mac was available |
+
+The [hosted macOS run at `08db635`](https://github.com/orielhaim/osdns/actions/runs/52457762444/job/162279429043)
+passed nine native checks, including synthetic updates, watcher shutdown and
+detachment by changed and identical writes. That run predates the failed
+compensation and process-exit smoke tests.
 
 Both BSD guests used private writable QEMU overlays. Both passed Clippy with
 all features, no defaults and each native backend alone. Linux and Windows
@@ -303,9 +310,9 @@ and `windows-sys` as warnings.
   sample the first new answer arrived within 2 ms and no queries hit the
   previous receiver. These samples depend on libc caches and scheduling.
 
-**What remains unverified.** The macOS synthetic service, owner-session
-rules, actual unscoped, scoped and more-specific resolver behavior, cleanup
-on process exit and recovery after configd interruption need native runs.
+**What remains unverified.** On macOS, failed compensation, process-exit
+cleanup, actual query delivery for catch-all and more-specific rules, search
+expansion and recovery after configd interruption still need native runs.
 The controlled network changes elsewhere used virtual links and native
 resolver services. They do not establish real Wi-Fi/Ethernet handoff,
 sleep/wake behavior, actual DHCP negotiation, a physical reboot, arbitrary

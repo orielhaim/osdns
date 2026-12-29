@@ -9,7 +9,7 @@ use crate::error::{ConflictReason, Error, Result};
 use crate::manager::Inner;
 use crate::ownership::{ResourceId, ResourceLock};
 use crate::platform::{NativeSession, Plan, ResourceStatus};
-use crate::transaction::{LiveRecord, LiveState, transaction_error};
+use crate::transaction::{InstallFailure, LiveRecord, LiveState, transaction_error};
 
 /// A point-in-time observation. Even verified resolver configuration does not
 /// prove which server received a query or guarantee traffic isolation.
@@ -59,6 +59,10 @@ pub(crate) struct LiveLease {
 
 pub(crate) type SharedLease = Arc<Mutex<LiveLease>>;
 
+fn session_retry_id(id: Uuid) -> ResourceId {
+    ResourceId::new(format!("lease:{}", id.simple())).expect("canonical lease ID")
+}
+
 impl LiveLease {
     pub(crate) fn resources(&self) -> Vec<ResourceId> {
         match &self.binding {
@@ -81,9 +85,9 @@ impl LiveLease {
                 .or(state.retiring.first())
                 .map(|entry| &entry.record.resource),
         };
-        resource.cloned().unwrap_or_else(|| {
-            ResourceId::new(format!("lease:{}", self.id.simple())).expect("canonical lease ID")
-        })
+        resource
+            .cloned()
+            .unwrap_or_else(|| session_retry_id(self.id))
     }
 
     pub(crate) fn contains(&self, id: &ResourceId) -> bool {
@@ -95,6 +99,76 @@ impl LiveLease {
                 .chain(&state.retiring)
                 .any(|entry| &entry.record.resource == id),
         }
+    }
+
+    /// A disconnected session may temporarily have no keys. Give Enforce
+    /// one internal retry target without claiming a missing DNS resource.
+    fn registrations(&self, inner: &Inner) -> Vec<ResourceId> {
+        let mut ids = self.resources();
+        if matches!(self.binding, Binding::Session(_))
+            && ids.is_empty()
+            && inner.conflict_policy == crate::ConflictPolicy::Enforce
+        {
+            ids.push(self.diagnostic_id());
+        }
+        ids
+    }
+
+    pub(crate) fn tracks(&self, resource: &ResourceId) -> bool {
+        self.contains(resource)
+            || matches!(&self.binding, Binding::Session(s) if s.resources().is_empty()
+                && self.diagnostic_id() == *resource)
+    }
+
+    /// A native operation can acquire or lose keys even on error. Synchronize
+    /// registrations with the worker's response before propagating the result.
+    fn session_call<T>(
+        &mut self,
+        inner: &Inner,
+        shared: &SharedLease,
+        call: impl FnOnce(&mut dyn NativeSession) -> Result<T>,
+    ) -> Result<(T, bool)> {
+        let old = self.registrations(inner);
+        let Binding::Session(session) = &mut self.binding else {
+            unreachable!("session operation on a persistent lease");
+        };
+        let outcome = call(session.as_mut());
+        let current = self.registrations(inner);
+        if current == old {
+            return outcome.map(|value| (value, false));
+        }
+        // An event queued for a detached key disappears with its registration.
+        // Recheck the session through its survivors, even unchanged keys.
+        for id in &current {
+            inner.track_change(id, shared);
+        }
+        for id in &old {
+            if !current.contains(id) {
+                inner.unregister_active(id);
+            }
+        }
+        outcome.map(|value| (value, true))
+    }
+
+    fn update_session(
+        &mut self,
+        inner: &Inner,
+        shared: &SharedLease,
+        intent: &DnsConfig,
+    ) -> Result<bool> {
+        let (_, changed) =
+            self.session_call(inner, shared, |session| session.update(&intent.policy))?;
+        self.intent.clone_from(intent);
+        Ok(changed)
+    }
+
+    pub(crate) fn reconcile_session(
+        &mut self,
+        inner: &Inner,
+        shared: &SharedLease,
+    ) -> Result<bool> {
+        self.session_call(inner, shared, |session| session.reconcile())
+            .map(|(_, changed)| changed)
     }
 
     pub(crate) fn follows_topology(&self) -> bool {
@@ -130,25 +204,11 @@ impl LiveLease {
             }
         };
         match (&mut self.binding, plan) {
-            (Binding::Session(session), Plan::Session) => {
+            (Binding::Session(_), Plan::Session) => {
                 if automatic {
-                    session.reconcile()?;
-                    return Ok(false);
+                    return self.reconcile_session(inner, shared);
                 }
-                let old = session.resources().to_vec();
-                session.update(&intent.policy)?;
-                for id in &old {
-                    if !session.resources().contains(id) {
-                        inner.unregister_active(id);
-                    }
-                }
-                for id in session.resources() {
-                    if !old.contains(id) {
-                        inner.register_active(id, shared);
-                    }
-                }
-                self.intent.clone_from(intent);
-                Ok(old != session.resources())
+                self.update_session(inner, shared, intent)
             }
             (
                 Binding::Journaled(state),
@@ -186,7 +246,7 @@ impl LiveLease {
         }
     }
 
-    fn inspect(&self, inner: &Inner) -> Result<LeaseStatus> {
+    fn inspect(&mut self, inner: &Inner, shared: &SharedLease) -> Result<LeaseStatus> {
         if self.phase != Phase::Active {
             return Ok(LeaseStatus::Indeterminate(
                 "lease is ending or interrupted".into(),
@@ -194,7 +254,11 @@ impl LiveLease {
         }
         let mut verification = crate::Verification::Configuration;
         match &self.binding {
-            Binding::Session(session) => verification = session.verify()?,
+            Binding::Session(_) => {
+                verification = self
+                    .session_call(inner, shared, |session| session.verify())?
+                    .0;
+            }
             Binding::Journaled(state) => {
                 if state.records.iter().any(|e| {
                     matches!(
@@ -224,7 +288,7 @@ impl LiveLease {
                 }
                 for entry in &state.records {
                     let record = &entry.record;
-                    if matches!(entry.state, LiveState::Expired) {
+                    if matches!(entry.state, LiveState::Expired(_)) {
                         return Ok(LeaseStatus::Degraded(format!(
                             "{} needs a replacement incarnation",
                             record.resource
@@ -261,9 +325,7 @@ impl LiveLease {
                             record.resource
                         )));
                     }
-                    verification = inner
-                        .backend
-                        .activation(&record.resource, &self.intent.policy)?;
+                    verification = inner.backend.activation(&current, &self.intent.policy)?;
                 }
             }
         }
@@ -292,7 +354,7 @@ struct Transition {
 
 fn replacement(inner: &Inner, entry: &LiveRecord, follow: bool) -> Result<bool> {
     let record = &entry.record;
-    let status = if matches!(entry.state, LiveState::Expired) {
+    let status = if matches!(entry.state, LiveState::Expired(_)) {
         ResourceStatus::Gone
     } else {
         inner.backend.resource_status(&record.identity)?
@@ -324,7 +386,7 @@ impl Journaled {
         // Do not withdraw previous targets until the replacement has verified
         // and its evidence is safely published.
         for entry in &mut self.records {
-            if !matches!(entry.state, LiveState::Committed) {
+            if !matches!(entry.state, LiveState::Committed | LiveState::Expired(_)) {
                 inner.resolve_live(entry, None)?;
             }
         }
@@ -338,7 +400,7 @@ impl Journaled {
         if self
             .records
             .iter()
-            .any(|entry| !matches!(entry.state, LiveState::Committed))
+            .any(|entry| !matches!(entry.state, LiveState::Committed | LiveState::Expired(_)))
         {
             return Err(Error::IndeterminateMutation {
                 backend: inner.backend.kind(),
@@ -366,6 +428,39 @@ impl Journaled {
         }
     }
 
+    /// A failed change cannot replace the accepted intent. Keep only the
+    /// locks for unfinished additions, including their live native handles.
+    fn retain_failed_install(
+        &mut self,
+        inner: &Inner,
+        shared: &SharedLease,
+        failure: InstallFailure,
+        acquired: Vec<ResourceLock>,
+    ) -> Error {
+        for entry in failure.remaining {
+            let id = &entry.record.resource;
+            inner.track_change(id, shared);
+            if let Some(old) = self
+                .records
+                .iter_mut()
+                .find(|old| &old.record.resource == id)
+            {
+                // The selector was reused. Keep its single lock and registry
+                // entry while retaining proof of the *new* incarnation.
+                debug_assert!(matches!(old.state, LiveState::Expired(None)));
+                old.state = LiveState::Expired(Some(Box::new(entry)));
+            } else {
+                self.retiring.push(entry);
+            }
+        }
+        self.locks.extend(acquired.into_iter().filter(|lock| {
+            self.retiring
+                .iter()
+                .any(|e| &e.record.resource == lock.resource())
+        }));
+        failure.error
+    }
+
     /// Make-before-break. Never wait for a second lease's lock while holding
     /// our own, so two applications exchanging default routes cannot deadlock.
     fn transition(
@@ -378,7 +473,14 @@ impl Journaled {
         automatic: bool,
     ) -> Result<Transition> {
         if wanted.iter().any(|id| self.is_retiring(id)) {
-            self.finish(inner)?;
+            // Cleanup here precedes acceptance of the requested plan. Reserve
+            // CleanupPending for errors after the new intent is installed.
+            self.finish(inner).map_err(|error| match error {
+                Error::CleanupPending { mut failures } => {
+                    transaction_error(failures.remove(0), failures)
+                }
+                error => error,
+            })?;
         }
         let follow = automatic
             && !matches!(
@@ -423,20 +525,27 @@ impl Journaled {
         // Deserializing a journal would lose that evidence. Retire it once,
         // under the same selector lock, before preparing the next attempt.
         for entry in &mut self.records {
-            if replaced.contains(&entry.record.resource)
-                && !matches!(entry.state, LiveState::Expired)
-            {
+            if !replaced.contains(&entry.record.resource) {
+                continue;
+            }
+            if matches!(entry.state, LiveState::Expired(_)) {
+                inner.restore_live_state(entry)?;
+            } else {
                 inner
                     .journal
                     .remove(&entry.record.lease_id, &entry.record.resource)?;
-                entry.state = LiveState::Expired;
+                entry.state = LiveState::Expired(None);
             }
         }
         let (mut installed, mut pending) = if additions.is_empty() {
             (Vec::new(), Vec::new())
         } else {
-            let prepared = inner.install(id, &additions, &intent.policy)?;
-            (prepared.records, prepared.pending)
+            match inner.install(id, &additions, &intent.policy) {
+                Ok(prepared) => (prepared.records, prepared.pending),
+                Err(failure) => {
+                    return Err(self.retain_failed_install(inner, shared, failure, acquired));
+                }
+            }
         };
         let mut retained = self
             .records
@@ -450,23 +559,13 @@ impl Journaled {
         } else {
             inner.transact_update(&mut retained, &intent.policy)
         };
-        let retained_pending = result.map_err(|error| {
-            let mut cleanup = Vec::new();
-            for mut entry in installed.drain(..).rev() {
-                if let Err(err) = inner.restore_live_state(&mut entry) {
-                    cleanup.push(err);
-                    inner.register_active(&entry.record.resource, shared);
-                    self.retiring.push(entry);
-                }
+        match result {
+            Ok(retained_pending) => pending.extend(retained_pending),
+            Err(error) => {
+                let failure = inner.abort_install(error, installed, Vec::new());
+                return Err(self.retain_failed_install(inner, shared, failure, acquired));
             }
-            self.locks.extend(acquired.drain(..).filter(|lock| {
-                self.retiring
-                    .iter()
-                    .any(|e| &e.record.resource == lock.resource())
-            }));
-            transaction_error(error, cleanup)
-        })?;
-        pending.extend(retained_pending);
+        }
         if !changed {
             return Ok(Transition { changed, pending });
         }
@@ -521,7 +620,11 @@ impl Lease {
             } => {
                 validate_targets(&resources)?;
                 let locks = inner.locks.acquire_all(&resources)?;
-                let prepared = inner.install(id, &resources, &intent.policy)?;
+                // There is no live owner on initial failure. Recovery uses
+                // only the evidence published under these locks.
+                let prepared = inner
+                    .install(id, &resources, &intent.policy)
+                    .map_err(|failure| failure.error)?;
                 (
                     Binding::Journaled(Journaled {
                         pinned_guid,
@@ -540,7 +643,7 @@ impl Lease {
             phase: Phase::Active,
             observing: false,
         }));
-        for resource in state.lock().resources() {
+        for resource in state.lock().registrations(&inner) {
             inner.register_active(&resource, &state);
         }
         Ok(Self {
@@ -590,7 +693,7 @@ impl Lease {
 
     /// Checks ownership, configuration and observable resolver activation now.
     pub fn status(&self) -> LeaseStatus {
-        match self.state.lock().inspect(&self.inner) {
+        match self.state.lock().inspect(&self.inner, &self.state) {
             Ok(status) => status,
             Err(
                 Error::ExternalModification { resource, .. }
@@ -607,8 +710,8 @@ impl Lease {
     /// Later registrations can affect precedence without touching an earlier
     /// source. A batch succeeds only if all its policies still coexist.
     pub(crate) fn check_installed(&self) -> Result<()> {
-        let state = self.state.lock();
-        match state.inspect(&self.inner)? {
+        let mut state = self.state.lock();
+        match state.inspect(&self.inner, &self.state)? {
             LeaseStatus::Installed(_) => Ok(()),
             LeaseStatus::Conflict(resource) => Err(Error::ExternalModification {
                 resource,
@@ -738,6 +841,11 @@ impl Lease {
                 for resource in session.resources() {
                     inner.unregister_active(resource);
                 }
+                if session.resources().is_empty()
+                    && inner.conflict_policy == crate::ConflictPolicy::Enforce
+                {
+                    inner.unregister_active(&session_retry_id(self.lease_id));
+                }
                 if let Err(error) = session.close() {
                     errors.push(error);
                 }
@@ -859,6 +967,144 @@ mod tests {
     use super::*;
     use crate::testing::{FakeDns, manager_for_testing};
     use std::time::Duration;
+
+    /// Simulate a two-key session that loses a key, changes which key
+    /// survives compensation, then loses its last handle during repair.
+    struct InterruptedSession {
+        ids: Vec<ResourceId>,
+        original: ResourceId,
+        replacement: ResourceId,
+    }
+
+    impl NativeSession for InterruptedSession {
+        fn resources(&self) -> &[ResourceId] {
+            &self.ids
+        }
+
+        fn update(&mut self, _: &crate::normalize::NormalizedConfig) -> Result<()> {
+            self.ids = vec![self.replacement.clone()];
+            Err(transaction_error(
+                Error::BackendUnavailable("update interrupted".into()),
+                vec![Error::BackendUnavailable("rollback interrupted".into())],
+            ))
+        }
+
+        fn reconcile(&mut self) -> Result<()> {
+            if !self.ids.is_empty() {
+                self.ids.clear();
+                return Err(Error::BackendUnavailable("disconnected".into()));
+            }
+            self.ids.push(self.original.clone());
+            Ok(())
+        }
+
+        fn verify(&mut self) -> Result<crate::Verification> {
+            if self.ids.len() == 2 {
+                return Err(Error::ExternalModification {
+                    resource: self.ids.pop().unwrap(),
+                    detail: "session key detached".into(),
+                });
+            }
+            Ok(crate::Verification::ResolverOrder)
+        }
+
+        fn close(&mut self) -> Result<()> {
+            self.ids.clear();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn session_registration_follows_survivors_even_when_update_and_repair_fail() {
+        use crate::testing::{DebugReconcile, manager_for_testing_with_policy};
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_for_testing_with_policy(
+            "session",
+            &dir.path().join("state"),
+            &FakeDns::new(),
+            Duration::ZERO,
+            crate::ConflictPolicy::Enforce,
+        )
+        .unwrap();
+        let policy = |server: &str| {
+            DnsConfig::builder(DnsScope::Global)
+                .nameserver(server.parse().unwrap())
+                .build()
+                .unwrap()
+        };
+        let initial = policy("192.0.2.1");
+        let original = ResourceId::new("session:original").unwrap();
+        let replacement = ResourceId::new("session:replacement").unwrap();
+        let session = InterruptedSession {
+            ids: vec![original.clone(), replacement.clone()],
+            original: original.clone(),
+            replacement: replacement.clone(),
+        };
+        let bootstrap = manager.apply(&initial).unwrap();
+        let inner = Arc::clone(&bootstrap.inner);
+        bootstrap.restore().unwrap();
+        let id = Uuid::new_v4();
+        let state = Arc::new(Mutex::new(LiveLease {
+            id,
+            intent: initial.clone(),
+            binding: Binding::Session(Box::new(session)),
+            phase: Phase::Active,
+            observing: false,
+        }));
+        inner.register_active(&original, &state);
+        inner.register_active(&replacement, &state);
+        let lease = Lease {
+            inner: inner.clone(),
+            state: state.clone(),
+            lease_id: id,
+            is_noop: false,
+        };
+        // Losing the changed key also removes its queued event. The surviving
+        // key must carry the next pass even if it did not change itself.
+        inner.reconciler.schedule(replacement.clone(), false);
+        assert_eq!(lease.status(), LeaseStatus::Conflict(replacement.clone()));
+        assert_eq!(lease.resources(), std::slice::from_ref(&original));
+        assert_eq!(
+            manager.pending_reconciliation(),
+            std::slice::from_ref(&original)
+        );
+        assert!(matches!(
+            state
+                .lock()
+                .update_session(&inner, &state, &policy("192.0.2.2")),
+            Err(Error::TransactionFailed { .. })
+        ));
+        assert_eq!(lease.intent(), initial);
+        assert_eq!(lease.resources(), std::slice::from_ref(&replacement));
+        assert_eq!(lease.ownership(&original), None);
+        assert_eq!(
+            lease.ownership(&replacement),
+            Some(crate::Ownership::Session)
+        );
+        assert_eq!(
+            manager.debug_reconcile(original.as_str()).unwrap(),
+            DebugReconcile::NotOwned
+        );
+        assert_eq!(
+            manager.debug_reconcile(replacement.as_str()).unwrap(),
+            DebugReconcile::Failed
+        );
+        assert!(lease.resources().is_empty());
+        let retry = session_retry_id(id);
+        assert_eq!(lease.ownership(&retry), None);
+        assert_eq!(
+            manager.pending_reconciliation(),
+            std::slice::from_ref(&retry)
+        );
+        assert_eq!(
+            manager.debug_reconcile(retry.as_str()).unwrap(),
+            DebugReconcile::StillOurs
+        );
+        assert_eq!(lease.resources(), [original]);
+        lease.restore().unwrap();
+        assert!(inner.active.lock().is_empty());
+        assert!(manager.pending_reconciliation().is_empty());
+    }
 
     #[test]
     fn stale_selector_binding_rejects_refresh_and_update_before_mutation() {

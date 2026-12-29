@@ -61,7 +61,7 @@ if test -s /run/dnsmasq.pid; then
     done
 fi
 # Debug mode avoids setgroups, which is denied inside an unprivileged user namespace.
-/usr/sbin/dnsmasq --no-daemon --conf-file=/etc/dnsmasq.conf </dev/null >>/run/dnsmasq.log 2>&1 &
+/usr/sbin/dnsmasq --no-daemon "$@" --conf-file=/etc/dnsmasq.conf </dev/null >>/run/dnsmasq.log 2>&1 &
 echo $! >/run/dnsmasq.pid
 for _ in $(seq 1 100); do
     grep -q '0100007F:0035 .* 0A ' /proc/net/tcp && exit 0

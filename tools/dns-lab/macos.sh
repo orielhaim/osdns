@@ -55,7 +55,9 @@ cargo nextest archive --locked --all-features "${targets[@]}" --archive-file "$a
 if [[ ${1:-} == --smoke ]]; then
     run_lab -E 'binary(=backend_matrix) | binary(=macos)'
 fi
-run_lab --run-ignored only -E 'test(=platform::macos::session::tests::session_creation_and_detachment)'
+for test_name in session_creation_and_detachment failed_compensation_tracks_only_surviving_session_keys session_key_disappears_on_process_exit; do
+    run_lab --run-ignored only -E "test(=platform::macos::session::tests::$test_name)"
+done
 if [[ ${1:-} == --smoke ]]; then exit 0; fi
 
 for address in "${v4[@]}"; do

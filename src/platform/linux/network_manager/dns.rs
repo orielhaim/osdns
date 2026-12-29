@@ -9,7 +9,7 @@ use zbus::{OwnedVariant, Variant};
 use super::Settings;
 use crate::normalize::NormalizedConfig;
 use crate::platform::text_config::parse_nm_search_entries;
-use crate::{BackendKind, DnsConfig, DnsScope, Error, Result};
+use crate::{BackendKind, DnsConfig, DnsScope, DnsSuffix, Error, Result};
 
 const KIND: BackendKind = BackendKind::NetworkManager;
 
@@ -84,6 +84,13 @@ impl<A: FromStr + ToString + Copy + Into<IpAddr>> Family<A> {
                 .transpose()?
                 .unwrap_or_default(),
         })
+    }
+
+    fn domains(&self) -> &[String] {
+        match self {
+            Self::Active { search, .. } => search,
+            Self::Inactive => &[],
+        }
     }
 
     fn desired(&self, servers: Vec<A>, search: &[String]) -> Result<Self> {
@@ -180,6 +187,21 @@ impl Fields {
         })
     }
 
+    /// Applied connection settings, unlike the resolved table, distinguish
+    /// configured routes from domains supplied by DHCP or the DNS plugin.
+    pub(super) fn routes(&self) -> Result<Vec<DnsSuffix>> {
+        let mut routes = Vec::new();
+        for raw in self.v4.domains().iter().chain(self.v6.domains()) {
+            if let Some(name) = raw.strip_prefix('~') {
+                let suffix = DnsSuffix::parse(name)?;
+                if !routes.contains(&suffix) {
+                    routes.push(suffix);
+                }
+            }
+        }
+        Ok(routes)
+    }
+
     pub(super) fn desired(&self, plan: &NormalizedConfig) -> Result<Self> {
         if self.v4 == Family::Inactive && self.v6 == Family::Inactive {
             return Err(Error::unsupported(
@@ -254,6 +276,32 @@ mod tests {
             .entry(name.into())
             .or_default()
             .insert(key.into(), Variant::from(value).try_into().unwrap());
+    }
+
+    #[test]
+    fn configured_routes_include_both_families_even_with_extended_servers() {
+        let mut settings = Settings::new();
+        for (name, domains) in [
+            ("ipv4", vec!["~corp.test", "search.test", "~"]),
+            ("ipv6", vec!["~CORP.test.", "~v6.test", "~."]),
+        ] {
+            let section = settings.entry(name.into()).or_default();
+            section.insert(
+                "dns-search".into(),
+                Variant::from(domains).try_into().unwrap(),
+            );
+            section.insert(
+                "dns-data".into(),
+                Variant::from(vec!["dns+tls://192.0.2.53"])
+                    .try_into()
+                    .unwrap(),
+            );
+        }
+        let fields = Fields::read(&settings).unwrap();
+        assert_eq!(
+            fields.routes().unwrap(),
+            ["corp.test", ".", "v6.test"].map(|d| DnsSuffix::parse(d).unwrap())
+        );
     }
 
     #[test]

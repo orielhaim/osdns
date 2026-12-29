@@ -61,11 +61,13 @@ also handles a duplicated file description lingering across fork and exec.
    leases exchanging targets. A proven replacement at the same selector
    invalidates the old incarnation. Never copy that object's original fields
    onto its successor.
-5. A failed update compensates changes for which evidence is still available.
+5. If installation and compensation both fail, the previous intent stands.
+   The lease keeps unfinished targets, locks and live evidence for retry,
+   including a replacement at the same selector. Once native release is
+   verified, only journal removal can remain for that target.
    `UpdatePending` and `CleanupPending` mean the new intent was accepted.
-   Retry publication or retirement with `refresh`. Once teardown begins,
-   completed targets stay released. A failed explicit restore returns the
-   remaining lease. Drop is best effort.
+   Retry publication or cleanup with `refresh`. A failed explicit restore
+   returns the remaining lease. Drop is best effort.
 
 Recovery checks schema, filename, owner, backend, unique claims and the native
 identity. It can clear already-released or definitively obsolete claims.
@@ -133,12 +135,14 @@ again exclusively under Enforce.
 
 `SetMultiple` offers no dependable per-key success evidence. Install and
 verify needed entries, close superseded groups and attempt compensation on
-failure. There is no multi-key atomicity claim. A bounded `scutil --dns`
+failure. If compensation fails, close newly introduced groups independently.
+The worker reports surviving sessions even on error so the lease and watcher
+track the same keys. A bounded `scutil --dns`
 probe checks the unscoped resolver table, exact suffix, port, addresses,
 order, conflicting ties and search behavior. It avoids linking to the
 [packed dnsinfo ABI](https://github.com/apple-oss-distributions/configd/blob/585b7f2fca293f4642d21d15c5daf187f63c4796/dnsinfo/dnsinfo.h).
-An unrecognized table or unselected resolver fails activation. These are
-source-based implementation choices. **Live Mac validation is outstanding.**
+An unrecognized table or unselected resolver fails activation.
+See [native coverage and remaining checks](validation.md#macos).
 
 A named physical service uses guarded shared fields and keeps unrelated
 dictionary keys. The synthetic path needs neither an `/etc/resolver` file
@@ -169,7 +173,9 @@ explicitly for an unmanaged tunnel. A delegated split request requires an
 active resolved stub path. After Reapply, the backend checks
 [resolve1](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html)
 for the servers and domains, including default participation for private
-links. Missing propagation is an activation failure. NetworkManager's
+links. Updates and release also wait for withdrawn routing domains from
+the previous connection settings to disappear. Unrelated inherited and
+plugin-generated domains are allowed. NetworkManager's
 dnsmasq plugin provides configuration-level evidence only.
 
 A shared request connection is replaced under an async mutex on disconnect.
@@ -266,7 +272,9 @@ network namespace and corresponding UDP and TCP listeners. Check every
 requested forwarding zone and ensure private upstreams are absent from the
 default list. The [dnsmasq hook](https://github.com/NetworkConfiguration/openresolv/blob/master/dnsmasq.in)
 needs an identifiable include, upstream path and a reload model that actually
-loads changed zones. SIGHUP alone cannot reload those rules. The
+loads changed zones. SIGHUP alone cannot reload those rules. Multiple
+command-line `-C` or `--conf-file` options make verification fail because
+[dnsmasq](https://dnsmasq.org/docs/dnsmasq-man.html) loads every file. The
 [Unbound hook](https://github.com/NetworkConfiguration/openresolv/blob/master/unbound.in)
 must agree with `unbound-control list_forwards`. No daemon is installed or
 reconfigured by the library. BIND, arbitrary includes, unverified subscribers
@@ -285,7 +293,9 @@ resolver data. This caused false ownership conflicts in the guest tests.
 
 Linux uses inotify and rearms missing or replaced paths. FreeBSD and NetBSD
 use kqueue for directories and the files currently occupying those names.
-A close-on-exec pipe wakes shutdown. The BSD backends manage global sources
+A coalesced write and rename reports the write even if the same inode is
+back at its original path. A close-on-exec pipe wakes shutdown.
+The BSD backends manage global sources
 or a global file. FreeBSD Netlink socket support would observe unrelated
 link changes while missing file and source replacement, and would leave
 NetBSD needing a second mechanism. kqueue directly covers both targets.

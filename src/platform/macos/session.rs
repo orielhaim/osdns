@@ -182,7 +182,19 @@ impl Store {
         for (i, record) in policy.0.iter().enumerate() {
             if let Some(record) = record {
                 match &mut self.keys[i] {
-                    Some(key) => key.set(self.ids[i], record)?,
+                    Some(key) => {
+                        if let Err(error) = key.set(self.ids[i], record) {
+                            // A regular writer can detach even an identical
+                            // dictionary. A rejected session write proves loss.
+                            if matches!(
+                                error,
+                                Error::ResourceGone { .. } | Error::ExternalModification { .. }
+                            ) {
+                                self.keys[i] = None;
+                            }
+                            return Err(error);
+                        }
+                    }
                     None => self.keys[i] = Some(Key::add(self.ids[i], record)?),
                 }
             }
@@ -192,12 +204,9 @@ impl Store {
                 && let Some(key) = &self.keys[i]
             {
                 key.check(self.ids[i])?;
-                self.keys[i]
-                    .take()
-                    .expect("checked key")
-                    .release(self.ids[i])?;
             }
         }
+        self.release_except(Some(policy))?;
         self.activated(policy, true)
     }
 
@@ -241,10 +250,15 @@ impl Store {
             let old = self.intent.clone();
             return match self.install(&old) {
                 Ok(()) => Err(primary),
-                Err(cleanup) => Err(crate::transaction::transaction_error(
-                    primary,
-                    vec![cleanup],
-                )),
+                Err(cleanup) => {
+                    // A failed restoration of one slot must not leave a
+                    // newly introduced catch-all active on the other slot.
+                    let mut failures = vec![cleanup];
+                    if let Err(error) = self.release_except(Some(&old)) {
+                        failures.push(error);
+                    }
+                    Err(crate::transaction::transaction_error(primary, failures))
+                }
             };
         }
         self.intent = policy;
@@ -281,9 +295,12 @@ impl Store {
         }
     }
 
-    fn close(&mut self) -> Result<()> {
+    fn release_except(&mut self, keep: Option<&Policy>) -> Result<()> {
         let mut errors = Vec::new();
-        for (id, slot) in self.ids.iter().zip(&mut self.keys) {
+        for (i, (id, slot)) in self.ids.iter().zip(&mut self.keys).enumerate() {
+            if keep.is_some_and(|policy| policy.0[i].is_some()) {
+                continue;
+            }
             if let Some(key) = slot.take()
                 && let Err(error) = key.release(*id)
             {
@@ -299,6 +316,27 @@ impl Store {
             ))
         }
     }
+
+    fn reply(&mut self, result: Result<()>, ids: &[ResourceId; 2]) -> Reply {
+        // Never infer the surviving keys from either proposed or accepted
+        // policy. Keep handles on transient errors, drop proven losses only.
+        let mut resources = Vec::with_capacity(2);
+        for (i, slot) in self.keys.iter_mut().enumerate() {
+            if let Some(key) = slot {
+                if result.is_err()
+                    && matches!(
+                        key.check(self.ids[i]),
+                        Err(Error::ResourceGone { .. } | Error::ExternalModification { .. })
+                    )
+                {
+                    *slot = None;
+                } else {
+                    resources.push(ids[i].clone());
+                }
+            }
+        }
+        Reply { result, resources }
+    }
 }
 
 enum Request {
@@ -307,12 +345,14 @@ enum Request {
     Reconcile,
     Close,
 }
-type Reply = SyncSender<Result<()>>;
+struct Reply {
+    result: Result<()>,
+    resources: Vec<ResourceId>,
+}
 
 pub(super) struct Session {
-    id: Uuid,
     resources: Vec<ResourceId>,
-    tx: SyncSender<(Request, Reply)>,
+    tx: SyncSender<(Request, SyncSender<Reply>)>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -320,64 +360,66 @@ fn service_ids(id: Uuid) -> [Uuid; 2] {
     [id, Uuid::new_v5(&id, b"search")]
 }
 
-fn resources(id: Uuid, intent: &Policy) -> Result<Vec<ResourceId>> {
-    service_ids(id)
-        .into_iter()
-        .zip(&intent.0)
-        .filter(|(_, entry)| entry.is_some())
-        .map(|(id, _)| MacosBackend::service_resource(&id.to_string()))
-        .collect()
-}
-
 impl Session {
     pub(super) fn start(id: Uuid, intent: Policy) -> Result<Box<dyn NativeSession>> {
-        let resources = resources(id, &intent)?;
-        let (tx, rx) = mpsc::sync_channel::<(Request, Reply)>(0);
+        let ids = service_ids(id);
+        let resources = [
+            MacosBackend::service_resource(&ids[0].to_string())?,
+            MacosBackend::service_resource(&ids[1].to_string())?,
+        ];
+        let (tx, rx) = mpsc::sync_channel::<(Request, SyncSender<Reply>)>(0);
         let (ready, started) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("osdns-configd".into())
             .spawn(move || {
                 let mut store = Store {
-                    ids: service_ids(id),
+                    ids,
                     keys: [None, None],
                     intent: intent.clone(),
                 };
                 let result = store.install(&intent);
                 let success = result.is_ok();
-                if ready.send(result).is_err() || !success {
+                if ready.send(store.reply(result, &resources)).is_err() || !success {
                     return;
                 }
                 while let Ok((request, reply)) = rx.recv() {
+                    let closing = matches!(request, Request::Close);
                     let result = match request {
                         Request::Update(policy) => store.update(policy),
                         Request::Verify => store.activated(&store.intent, false),
                         Request::Reconcile => store.reconcile(),
-                        Request::Close => {
-                            let _ = reply.send(store.close());
-                            return;
-                        }
+                        Request::Close => store.release_except(None),
                     };
-                    if reply.send(result).is_err() {
+                    if reply.send(store.reply(result, &resources)).is_err() || closing {
                         return;
                     }
                 }
             })?;
-        if let Err(error) = started.recv().unwrap_or_else(|_| Err(stopped())) {
-            let _ = worker.join();
-            return Err(error);
-        }
-        Ok(Box::new(Self {
-            id,
-            resources,
+        let mut session = Self {
+            resources: Vec::new(),
             tx,
             worker: Some(worker),
-        }))
+        };
+        session.receive(started)?;
+        Ok(Box::new(session))
     }
 
-    fn request(&self, request: Request) -> Result<()> {
+    fn receive(&mut self, response: mpsc::Receiver<Reply>) -> Result<()> {
+        let Ok(reply) = response.recv() else {
+            self.resources.clear();
+            return Err(stopped());
+        };
+        self.resources = reply.resources;
+        reply.result
+    }
+
+    fn request(&mut self, request: Request) -> Result<()> {
         let (reply, response) = mpsc::sync_channel(1);
-        self.tx.send((request, reply)).map_err(|_| stopped())?;
-        response.recv().map_err(|_| stopped())?
+        if self.tx.send((request, reply)).is_err() {
+            self.resources.clear();
+            return Err(stopped());
+        }
+        self.receive(response)
     }
 }
 
@@ -389,16 +431,12 @@ impl NativeSession for Session {
     fn resources(&self) -> &[ResourceId] {
         &self.resources
     }
-    fn verify(&self) -> Result<Verification> {
+    fn verify(&mut self) -> Result<Verification> {
         self.request(Request::Verify)?;
         Ok(Verification::ResolverOrder)
     }
     fn update(&mut self, plan: &NormalizedConfig) -> Result<()> {
-        let policy = Policy::new(plan)?;
-        let wanted = resources(self.id, &policy)?;
-        self.request(Request::Update(policy))?;
-        self.resources = wanted;
-        Ok(())
+        self.request(Request::Update(Policy::new(plan)?))
     }
     fn reconcile(&mut self) -> Result<()> {
         self.request(Request::Reconcile)
@@ -423,9 +461,7 @@ impl Drop for Session {
 mod tests {
     use super::*;
 
-    #[test]
-    #[ignore = "requires explicit opt-in on a disposable Mac"]
-    fn session_creation_and_detachment() {
+    fn require_disposable_mac() {
         assert_eq!(
             std::env::var("OSDNS_ALLOW_SYSTEM_MUTATION").as_deref(),
             Ok("1")
@@ -434,17 +470,111 @@ mod tests {
             std::env::var("OSDNS_LAB_BACKEND").as_deref(),
             Ok("disposable-macos")
         );
+    }
+
+    #[test]
+    #[ignore = "requires explicit opt-in on a disposable Mac"]
+    fn failed_compensation_tracks_only_surviving_session_keys() {
+        use crate::{DnsConfig, DnsManager, DnsScope, Ownership};
+        require_disposable_mac();
+        let dir = tempfile::tempdir().unwrap();
+        let manager = DnsManager::builder()
+            .owner("io.osdns.session-test")
+            .state_dir(dir.path().join("state"))
+            .build()
+            .unwrap();
+        let regular = sc::store().unwrap();
+        let suffix = format!("{}.osdns.test", Uuid::new_v4().simple());
+        let policy = |searchable| {
+            let mut builder = DnsConfig::builder(DnsScope::Global)
+                .nameserver("127.0.0.1".parse().unwrap())
+                .routing_domain(&suffix);
+            if searchable {
+                builder = builder.search_domain(&suffix);
+            }
+            builder.build().unwrap()
+        };
+        let initial = policy(true);
+        let lease = manager.apply(&initial).unwrap();
+        let original = lease.resources().remove(0);
+        let [route, search] = service_ids(lease.lease_id())
+            .map(|id| sc::dns_key(&id.to_string().to_ascii_uppercase()));
+
+        // The ordinary writer detaches the searchable key. Moving to a
+        // routing-only suffix creates the other slot before this is detected.
+        let mut foreign = Policy::new(&initial.policy).unwrap().0[1].take().unwrap();
+        foreign.order += 1;
+        let foreign = dictionary(&foreign);
+        assert!(regular.set(search.clone(), foreign.to_untyped()));
+        let result = lease.update(&policy(false));
+        assert_eq!(
+            regular.get(search.clone()).unwrap().as_CFType(),
+            foreign.as_CFType()
+        );
+        assert!(regular.remove(search));
+        assert!(matches!(result, Err(Error::TransactionFailed { .. })));
+        assert!(regular.get(route).is_none());
+        sc::missing().unwrap();
+        assert_eq!(lease.intent(), initial);
+        assert!(lease.resources().is_empty());
+        assert_eq!(lease.ownership(&original), None);
+        lease.refresh().unwrap();
+        assert_eq!(lease.ownership(&original), Some(Ownership::Session));
+        assert_eq!(lease.resources(), [original]);
+        lease.restore().unwrap();
+    }
+
+    fn unique_route(id: Uuid) -> Supplemental {
+        Supplemental {
+            servers: vec!["192.0.2.53".parse().unwrap()],
+            domains: vec![crate::DnsSuffix::parse(&format!("{}.osdns.test", id.simple())).unwrap()],
+            order: 110_000,
+            no_search: true,
+        }
+    }
+
+    #[test]
+    #[ignore = "requires explicit opt-in on a disposable Mac"]
+    fn session_key_disappears_on_process_exit() {
+        require_disposable_mac();
+        const CHILD: &str = "OSDNS_MACOS_SESSION_EXIT_ID";
+        if let Ok(id) = std::env::var(CHILD) {
+            let id = Uuid::parse_str(&id).unwrap();
+            let _session = Session::start(id, Policy([Some(unique_route(id)), None])).unwrap();
+            std::process::exit(86);
+        }
+        let id = Uuid::new_v4();
+        let exit = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "platform::macos::session::tests::session_key_disappears_on_process_exit",
+            ])
+            .env(CHILD, id.to_string())
+            .status()
+            .unwrap();
+        assert_eq!(exit.code(), Some(86));
+        let observer = sc::store().unwrap();
+        let key = sc::dns_key(&id.to_string().to_ascii_uppercase());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while observer.get(key.clone()).is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "session key outlived its process"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sc::missing().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires explicit opt-in on a disposable Mac"]
+    fn session_creation_and_detachment() {
+        require_disposable_mac();
         let regular = sc::store().unwrap();
         for identical in [false, true] {
             let id = Uuid::new_v4();
-            let plan = Supplemental {
-                servers: vec!["192.0.2.53".parse().unwrap()],
-                domains: vec![
-                    crate::DnsSuffix::parse(&format!("{}.osdns.test", id.simple())).unwrap(),
-                ],
-                order: 110_000,
-                no_search: true,
-            };
+            let plan = unique_route(id);
             let mut owned = Key::add(id, &plan).unwrap();
             assert!(matches!(
                 Key::add(id, &plan),

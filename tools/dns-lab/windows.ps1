@@ -38,10 +38,23 @@ try {
     $env:OSDNS_ALLOW_SYSTEM_MUTATION = '1'
     & C:\osdns-tests\windows-integration.ps1 -ArchiveDirectory C:\osdns-tests -ResolverLab *>&1 |
         Out-File -Encoding utf8 -FilePath $log
+    # PnP removal can finish before the adapter provider releases its
+    # registry key. Require a successful, empty enumeration after removal.
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            if (!(Get-NetAdapter -ErrorAction Stop)) { break }
+        } catch {
+            if ($_.FullyQualifiedErrorId -ne 'Windows System Error 1018,Get-NetAdapter') { throw }
+        }
+        if ($timer.Elapsed.TotalSeconds -ge 10) { throw 'Could not verify removal of the lab adapter' }
+        Start-Sleep -Milliseconds 100
+    }
     $rules = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig'
-    if ((Get-NetAdapter) -or (Get-ChildItem -LiteralPath $rules -ErrorAction SilentlyContinue) -or
-        (Get-ChildItem -LiteralPath "$env:ProgramData\osdns\journal" -Filter '*.json' -ErrorAction SilentlyContinue)) {
-        throw 'The lab left an adapter, NRPT rule or journal behind'
+    $journal = "$env:ProgramData\osdns\journal"
+    if (((Test-Path -LiteralPath $rules) -and (Get-ChildItem -LiteralPath $rules)) -or
+        ((Test-Path -LiteralPath $journal) -and (Get-ChildItem -LiteralPath $journal -Filter '*.json'))) {
+        throw 'The lab left an NRPT rule or journal behind'
     }
     'Cleanup verified' | Add-Content -LiteralPath $log -Encoding utf8
 } catch {

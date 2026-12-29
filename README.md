@@ -172,7 +172,7 @@ routing-only groups have separate lifetimes. Named physical services accept
 servers and search domains. Switching between a session and shared service
 settings requires a separate lease. Numeric selectors are unsupported. There is no
 `/etc/resolver` fallback or Network Extension entitlement requirement.
-Live configd and resolver behavior still needs validation on a disposable Mac.
+See [macOS validation](docs/validation.md#macos) for native coverage and hardware requirements.
 
 **Windows.** A split-only policy leaves adapter nameservers intact. Search
 lists and ordinary servers are separate IPv4 and IPv6 resources. NRPT rules

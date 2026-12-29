@@ -14,7 +14,7 @@ max-threads = 1
 filter = """
     binary(=backend_matrix) | binary(=dns_lab)
     | binary(=linux) | binary(=macos) | binary(=windows)
-    | test(=platform::macos::session::tests::session_creation_and_detachment)
+    | test(/^platform::macos::session::tests::/)
 """
 test-group = "serial"
 slow-timeout = { period = "30s", terminate-after = 6 }

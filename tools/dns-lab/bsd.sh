@@ -3,7 +3,11 @@
 set -eu
 case "$(uname -s)" in
     FreeBSD) expected=disposable-freebsd ;;
-    NetBSD) expected=disposable-netbsd ;;
+    NetBSD)
+        expected=disposable-netbsd
+        # Serialize the runner's discovery workers as well as test execution.
+        export TOKIO_WORKER_THREADS=1
+        ;;
     *) exit 2 ;;
 esac
 if [ "$(id -u)" != 0 ] || [ "${OSDNS_LAB_BACKEND:-}" != "$expected" ] || [ "${OSDNS_ALLOW_SYSTEM_MUTATION:-}" != 1 ]; then
