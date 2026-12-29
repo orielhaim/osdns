@@ -226,7 +226,7 @@ and out-of-band management. A guest can cover virtual link transitions.
 [GitHub-hosted Arm macOS limitations](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
 preclude assuming a nested guest or controllable Wi-Fi and Ethernet hardware.
 
-## Observed results for the 0.4.0 worktree
+## Observed results for 0.4.0
 
 These are local results. The CI workflow was linted locally. A test counted
 by the ordinary harness may have a closed mutation gate. Privileged runs

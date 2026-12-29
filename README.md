@@ -22,8 +22,7 @@ separate routing and firewall controls, including during startup and outages.
 osdns = "0.4"
 ```
 
-Rust 1.95 or newer is required. The 0.4.0 worktree is unreleased. Use a path
-dependency to try it locally. Configuration calls are synchronous. Mutations
+Rust 1.95 or newer is required. Configuration calls are synchronous. Mutations
 usually require elevated privileges and the library never elevates itself.
 
 ```rust
